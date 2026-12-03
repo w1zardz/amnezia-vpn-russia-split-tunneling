@@ -33,6 +33,7 @@ param(
     [switch]$NoRestart,
     [switch]$AllowVpnReconnect,
     [switch]$KeepCodexOpen,
+    [switch]$ApplyDeferred,
     [switch]$SelfTest,
     [switch]$Status,
     [switch]$RecoverOnly,
@@ -62,6 +63,9 @@ if ($DirectInterfaceIndex -and -not $TestYouTubeIngest) {
 }
 if ($PreparedPlanPath -and ($SelfTest -or $Status -or $RecoverOnly)) {
     throw '-PreparedPlanPath предназначен только для проверки или применения списка.'
+}
+if ($ApplyDeferred -and ($DryRun -or $SelfTest -or $Status -or $RecoverOnly -or $TestYouTubeIngest -or $PreparedPlanPath -or $AllowVpnReconnect -or $KeepCodexOpen)) {
+    throw '-ApplyDeferred применяется отдельно до старта AmneziaVPN и не совмещается с другими режимами.'
 }
 
 $IsWindowsHost = ($env:OS -eq 'Windows_NT')
@@ -2345,6 +2349,10 @@ if (-not $Source) {
     $Source = if ($Lite) { $ListLite } else { $ListFull }
 }
 
+if ($ApplyDeferred -and -not (Test-Path -LiteralPath $DeferredPath -PathType Leaf)) {
+    exit 0
+}
+
 $mutex = New-Object Threading.Mutex($false, "Global\Amnezia-Split-Route-Sync-$currentSid")
 $hasLock = $false
 try {
@@ -2378,6 +2386,61 @@ try {
     }
     if ($RecoverOnly) {
         Write-Host 'Recovery завершён; незавершённых routing-транзакций нет.'
+        exit 0
+    }
+
+    if ($ApplyDeferred) {
+        if (-not (Test-Path -LiteralPath $DeferredPath -PathType Leaf)) { exit 0 }
+        $sessionNow = Get-AmneziaSession
+        if ($sessionNow.GuiRunning -or $sessionNow.Connected) {
+            Write-Host 'Отложенный список сохранён: AmneziaVPN уже запущена.'
+            exit 0
+        }
+        $deferred = Read-JsonFile $DeferredPath
+        if ($null -eq $deferred -or $deferred.version -ne 1 -or -not $deferred.entries) {
+            throw "Некорректный файл отложенного обновления: $DeferredPath"
+        }
+        $deferredEntries = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($rawEntry in @($deferred.entries)) {
+            $entryText = ([string]$rawEntry).Trim()
+            if (-not $entryText) { continue }
+            if ($entryText.Contains('/')) {
+                $cidrObj = ConvertTo-Cidr $entryText
+                [void]$deferredEntries.Add($cidrObj.Text)
+            } elseif (Test-Hostname $entryText) {
+                [void]$deferredEntries.Add($entryText)
+            } else {
+                throw "Недопустимая запись в deferred-update.json: $entryText"
+            }
+        }
+        if ($deferredEntries.Count -lt $MinimumRoutes -or $deferredEntries.Count -gt ($MaximumEffectiveRoutes + 10)) {
+            throw "Недопустимое число записей в deferred-update.json: $($deferredEntries.Count)"
+        }
+        $applyResult = Invoke-RoutingTransaction $deferredEntries.ToArray() $exePath
+        $prevStatus = Read-JsonFile $StatusPath
+        $newStatus = [ordered]@{
+            changed                  = [bool]$applyResult.Changed
+            source                   = [string]$deferred.source
+            domain_count             = if ($prevStatus -and $prevStatus.PSObject.Properties['domain_count']) { [int]$prevStatus.domain_count } else { 0 }
+            cidr_count               = $deferredEntries.Count
+            effective_route_count    = @($deferredEntries | Where-Object { $_ -notin $PrivateSubnetRanges }).Count
+            active_routes_verified   = $false
+            routes_before_compaction = if ($prevStatus -and $prevStatus.PSObject.Properties['routes_before_compaction']) { [int]$prevStatus.routes_before_compaction } else { $deferredEntries.Count }
+            redundant_routes_removed = if ($prevStatus -and $prevStatus.PSObject.Properties['redundant_routes_removed']) { [int]$prevStatus.redundant_routes_removed } else { 0 }
+            unresolved_domain_count  = if ($prevStatus -and $prevStatus.PSObject.Properties['unresolved_domain_count']) { [int]$prevStatus.unresolved_domain_count } else { 0 }
+            local_subnets            = @($deferredEntries | Where-Object { $_ -in $PrivateSubnetRanges })
+            entry_count              = $deferredEntries.Count
+            manual_entries_preserved = [int]$applyResult.ManualCount
+            app_version              = $appVersion
+            dns_resolved_count       = if ($prevStatus -and $prevStatus.PSObject.Properties['dns_resolved_count']) { [int]$prevStatus.dns_resolved_count } else { 0 }
+            dns_cache_hours          = $DnsCacheHours
+            youtube_ingest_direct    = [bool]$YouTubeIngestDirect
+            youtube_ingest_addresses = @{}
+            updated_at               = [DateTime]::UtcNow.ToString('o')
+        }
+        Write-JsonAtomic $StatusPath $newStatus
+        Remove-Item -LiteralPath $DeferredPath -Force -ErrorAction SilentlyContinue
+        Write-Host "Отложенный список RU Direct применён до запуска VPN: $($deferredEntries.Count) записей."
         exit 0
     }
 
