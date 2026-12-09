@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "updated": "2026-12-08",
+  "updated": "2026-12-09",
   "source": "Team Cymru bulk whois + RIPEstat announced-prefixes",
-  "prefix_count": 2093,
+  "prefix_count": 2094,
   "external_count": 0,
   "external_domains": 0,
   "resolved_domains": 2041,
@@ -433,15 +433,6 @@
       "services": [],
       "source": "asn"
     },
-    "37.9.245.41/32": {
-      "asn": 16345,
-      "as_name": "BEE-AS - PJSC _Vimpelcom_, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
-    },
     "37.18.14.0/23": {
       "asn": 204720,
       "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
@@ -463,124 +454,7 @@
       "services": [],
       "source": "asn"
     },
-    "37.18.111.227/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.228/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.229/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.230/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.231/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.232/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.233/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.234/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.235/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.236/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.237/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.238/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.239/32": {
-      "asn": 208677,
-      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
-      "cc": "RU",
-      "services": [
-        "sber"
-      ],
-      "source": "dns"
-    },
-    "37.18.111.240/32": {
+    "37.18.110.246/32": {
       "asn": 208677,
       "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
       "cc": "RU",
@@ -644,6 +518,15 @@
       "services": [],
       "source": "asn"
     },
+    "37.140.192.41/32": {
+      "asn": 197695,
+      "as_name": "AS-REGRU - _Domain names registrar REG.RU_, Ltd, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "37.220.160.0/22": {
       "asn": 34879,
       "as_name": "NGENIX — основной российский CDN банков, медиа и ритейла",
@@ -670,6 +553,7 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
+        "avia",
         "brokers",
         "delivery-extra",
         "gosuslugi",
@@ -1126,8 +1010,6 @@
       "cc": "RU",
       "services": [
         "avito",
-        "food",
-        "shops",
         "streaming"
       ],
       "source": "asn"
@@ -1246,7 +1128,7 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "gosuslugi",
+        "avia",
         "ru-antiddos"
       ],
       "source": "asn"
@@ -1277,10 +1159,13 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
+        "avia",
         "delivery-extra",
         "gosuslugi",
         "mobile",
+        "nalog",
         "ru-antiddos",
+        "shops",
         "streaming"
       ],
       "source": "asn"
@@ -1301,11 +1186,9 @@
     },
     "46.235.190.0/23": {
       "asn": 34879,
-      "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
+      "as_name": "NGENIX — основной российский CDN банков, медиа и ритейла",
       "cc": "RU",
-      "services": [
-        "mobile"
-      ],
+      "services": [],
       "source": "asn"
     },
     "46.235.190.0/24": {
@@ -1321,6 +1204,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "46.243.172.235/32": {
+      "asn": 208677,
+      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
+      "cc": "RU",
+      "services": [
+        "sber"
+      ],
+      "source": "dns"
     },
     "46.243.177.102/32": {
       "asn": 203725,
@@ -2275,9 +2167,13 @@
     },
     "78.159.249.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "payments",
+        "sber",
+        "streaming"
+      ],
       "source": "asn"
     },
     "78.159.250.0/24": {
@@ -2289,18 +2185,18 @@
     },
     "78.159.251.0/24": {
       "asn": 57363,
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "cc": "RU",
+      "services": [],
+      "source": "asn"
+    },
+    "78.159.252.0/24": {
+      "asn": 57363,
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
         "avito"
       ],
-      "source": "asn"
-    },
-    "78.159.252.0/24": {
-      "asn": 57363,
-      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
-      "cc": "RU",
-      "services": [],
       "source": "asn"
     },
     "78.159.253.0/24": {
@@ -2447,6 +2343,15 @@
       ],
       "source": "asn"
     },
+    "80.68.253.14/32": {
+      "asn": 20848,
+      "as_name": "ROSBUSINESSCONSULTING-AS - ROSBUSINESSCONSULTING JSC, RU",
+      "cc": "RU",
+      "services": [
+        "news"
+      ],
+      "source": "dns"
+    },
     "80.87.201.22/32": {
       "asn": 29182,
       "as_name": "RU-JSCIOT - JSC IOT, RU",
@@ -2527,6 +2432,15 @@
       ],
       "source": "dns"
     },
+    "80.247.40.24/32": {
+      "asn": 25292,
+      "as_name": "VGTRK-AS - Federal State Unitary Enterprise _The Russian Television and Radio Broadcasting Company_, RU",
+      "cc": "RU",
+      "services": [
+        "media-extra"
+      ],
+      "source": "dns"
+    },
     "80.250.169.2/32": {
       "asn": 3267,
       "as_name": "IDDQD-AS - IDDQD-AS, RU",
@@ -2587,6 +2501,33 @@
       "cc": "RU",
       "services": [
         "news"
+      ],
+      "source": "dns"
+    },
+    "81.19.82.0/32": {
+      "asn": 24638,
+      "as_name": "RAMBLER-TELECOM-AS - Rambler Internet Holding LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
+    "81.19.82.1/32": {
+      "asn": 24638,
+      "as_name": "RAMBLER-TELECOM-AS - Rambler Internet Holding LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
+    "81.19.82.2/32": {
+      "asn": 24638,
+      "as_name": "RAMBLER-TELECOM-AS - Rambler Internet Holding LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
       ],
       "source": "dns"
     },
@@ -2718,11 +2659,9 @@
     },
     "81.222.127.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "tbank"
-      ],
+      "services": [],
       "source": "asn"
     },
     "82.147.65.36/32": {
@@ -3822,6 +3761,24 @@
       ],
       "source": "dns"
     },
+    "85.142.19.97/32": {
+      "asn": 3267,
+      "as_name": "IDDQD-AS - IDDQD-AS, RU",
+      "cc": "RU",
+      "services": [
+        "edu-extra"
+      ],
+      "source": "dns"
+    },
+    "85.142.19.98/32": {
+      "asn": 3267,
+      "as_name": "IDDQD-AS - IDDQD-AS, RU",
+      "cc": "RU",
+      "services": [
+        "edu-extra"
+      ],
+      "source": "dns"
+    },
     "85.142.115.0/24": {
       "asn": 47764,
       "as_name": "VK — VK-AS (Mail.ru, OK, MAX, Сферум, VK Captcha)",
@@ -3942,6 +3899,15 @@
       "cc": "RU",
       "services": [
         "telecom-extra"
+      ],
+      "source": "dns"
+    },
+    "87.226.166.137/32": {
+      "asn": 12389,
+      "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
       ],
       "source": "dns"
     },
@@ -4120,6 +4086,24 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "87.242.121.100/32": {
+      "asn": 208677,
+      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
+      "cc": "RU",
+      "services": [
+        "sber"
+      ],
+      "source": "dns"
+    },
+    "87.242.126.43/32": {
+      "asn": 208677,
+      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
+      "cc": "RU",
+      "services": [
+        "sber"
+      ],
+      "source": "dns"
     },
     "87.245.154.0/24": {
       "asn": 8901,
@@ -5344,15 +5328,6 @@
       ],
       "source": "asn"
     },
-    "91.221.199.119/32": {
-      "asn": 197482,
-      "as_name": "DGIS - DoubleGIS LLC, RU",
-      "cc": "RU",
-      "services": [
-        "misc-extra"
-      ],
-      "source": "dns"
-    },
     "91.221.199.120/32": {
       "asn": 197482,
       "as_name": "DGIS - DoubleGIS LLC, RU",
@@ -5450,9 +5425,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
         "shops",
-        "streaming",
         "tbank"
       ],
       "source": "asn"
@@ -5483,6 +5456,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
+        "food",
         "payments",
         "sber"
       ],
@@ -5504,11 +5478,9 @@
     },
     "91.231.239.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "shops"
-      ],
+      "services": [],
       "source": "asn"
     },
     "91.232.6.132/32": {
@@ -5539,6 +5511,15 @@
       ],
       "source": "dns"
     },
+    "91.232.230.48/32": {
+      "asn": 57570,
+      "as_name": "QIWIW-AS - QIWI JSC, RU",
+      "cc": "RU",
+      "services": [
+        "banks-extra"
+      ],
+      "source": "dns"
+    },
     "91.232.230.50/32": {
       "asn": 57570,
       "as_name": "QIWIW-AS - QIWI JSC, RU",
@@ -5549,6 +5530,15 @@
       "source": "dns"
     },
     "91.232.230.126/32": {
+      "asn": 57570,
+      "as_name": "QIWIW-AS - QIWI JSC, RU",
+      "cc": "RU",
+      "services": [
+        "payments"
+      ],
+      "source": "dns"
+    },
+    "91.232.230.139/32": {
       "asn": 57570,
       "as_name": "QIWIW-AS - QIWI JSC, RU",
       "cc": "RU",
@@ -5658,12 +5648,9 @@
     },
     "91.238.111.0/24": {
       "asn": 204720,
-      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
+      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
       "cc": "RU",
-      "services": [
-        "payments",
-        "shops"
-      ],
+      "services": [],
       "source": "asn"
     },
     "91.240.87.158/32": {
@@ -5694,9 +5681,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
-        "payments",
-        "sber"
+        "payments"
       ],
       "source": "asn"
     },
@@ -6244,6 +6229,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "94.139.255.93/32": {
+      "asn": 208677,
+      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
+      "cc": "RU",
+      "services": [
+        "sber"
+      ],
+      "source": "dns"
     },
     "95.129.232.0/22": {
       "asn": 57724,
@@ -8300,7 +8294,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "payments"
+        "sber"
       ],
       "source": "asn"
     },
@@ -8334,7 +8328,7 @@
       "cc": "RU",
       "services": [
         "avito",
-        "shops"
+        "streaming"
       ],
       "source": "asn"
     },
@@ -8359,16 +8353,8 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
-        "shops"
+        "avito"
       ],
-      "source": "asn"
-    },
-    "151.236.72.0/22": {
-      "asn": 57363,
-      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
-      "cc": "RU",
-      "services": [],
       "source": "asn"
     },
     "151.236.72.0/24": {
@@ -8376,10 +8362,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
-        "payments",
-        "sber",
-        "shops"
+        "payments"
       ],
       "source": "asn"
     },
@@ -8395,8 +8378,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "shops",
-        "streaming"
+        "shops"
       ],
       "source": "asn"
     },
@@ -8412,8 +8394,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "shops",
-        "streaming"
+        "shops"
       ],
       "source": "asn"
     },
@@ -8460,10 +8441,7 @@
       "cc": "RU",
       "services": [
         "food",
-        "payments",
-        "sber",
-        "shops",
-        "streaming"
+        "payments"
       ],
       "source": "asn"
     },
@@ -8479,8 +8457,6 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "avito",
-        "food",
         "tbank"
       ],
       "source": "asn"
@@ -8529,8 +8505,8 @@
       "cc": "RU",
       "services": [
         "food",
-        "payments",
-        "sber"
+        "sber",
+        "shops"
       ],
       "source": "asn"
     },
@@ -8578,12 +8554,9 @@
     },
     "151.236.94.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "food",
-        "payments"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.95.0/24": {
@@ -8641,8 +8614,8 @@
       "cc": "RU",
       "services": [
         "food",
-        "payments",
-        "sber"
+        "sber",
+        "shops"
       ],
       "source": "asn"
     },
@@ -8657,9 +8630,11 @@
     },
     "151.236.104.0/24": {
       "asn": 204720,
-      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
+      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "sber"
+      ],
       "source": "asn"
     },
     "151.236.106.0/24": {
@@ -8695,8 +8670,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
-        "sber",
+        "payments",
         "tbank"
       ],
       "source": "asn"
@@ -8713,7 +8687,6 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "food",
         "streaming"
       ],
       "source": "asn"
@@ -8804,9 +8777,11 @@
     },
     "151.236.120.0/24": {
       "asn": 204720,
-      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
+      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "payments"
+      ],
       "source": "asn"
     },
     "151.236.121.0/24": {
@@ -8814,8 +8789,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "payments",
-        "shops"
+        "payments"
       ],
       "source": "asn"
     },
@@ -8826,13 +8800,18 @@
       "services": [],
       "source": "asn"
     },
+    "151.236.122.0/24": {
+      "asn": 57363,
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "cc": "RU",
+      "services": [],
+      "source": "asn"
+    },
     "151.236.123.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "avito"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.127.0/24": {
@@ -10150,6 +10129,15 @@
       "services": [],
       "source": "asn"
     },
+    "178.170.195.49/32": {
+      "asn": 208677,
+      "as_name": "CLOUDRU-AS - _Cloud Technologies_ LLC trading as Cloud.ru, RU",
+      "cc": "RU",
+      "services": [
+        "sber"
+      ],
+      "source": "dns"
+    },
     "178.176.128.128/32": {
       "asn": 31133,
       "as_name": "MF-MGSM-AS - PJSC MegaFon, RU",
@@ -10635,6 +10623,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
+        "food",
         "tbank"
       ],
       "source": "asn"
@@ -10779,7 +10768,8 @@
         "news",
         "nomerogram",
         "shops",
-        "streaming"
+        "streaming",
+        "tv"
       ],
       "source": "asn"
     },
@@ -11099,6 +11089,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "185.72.229.14/32": {
+      "asn": 20848,
+      "as_name": "ROSBUSINESSCONSULTING-AS - ROSBUSINESSCONSULTING JSC, RU",
+      "cc": "RU",
+      "services": [
+        "news"
+      ],
+      "source": "dns"
     },
     "185.73.192.0/22": {
       "asn": 44386,
@@ -13145,12 +13144,30 @@
       ],
       "source": "dns"
     },
+    "194.67.72.31/32": {
+      "asn": 197695,
+      "as_name": "AS-REGRU - _Domain names registrar REG.RU_, Ltd, RU",
+      "cc": "RU",
+      "services": [
+        "cloud-extra"
+      ],
+      "source": "dns"
+    },
     "194.67.99.68/32": {
       "asn": 197695,
       "as_name": "AS-REGRU - _Domain names registrar REG.RU_, Ltd, RU",
       "cc": "RU",
       "services": [
         "health-extra"
+      ],
+      "source": "dns"
+    },
+    "194.85.207.201/32": {
+      "asn": 57867,
+      "as_name": "REA-AS - Federal State Budgetary Educational Institution of Higher Education _G.V. Plekhanov Russian University of Economics_, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
       ],
       "source": "dns"
     },
@@ -13987,14 +14004,20 @@
       "services": [],
       "source": "asn"
     },
+    "195.209.80.0/23": {
+      "asn": 34879,
+      "as_name": "NGENIX — основной российский CDN банков, медиа и ритейла",
+      "cc": "RU",
+      "services": [],
+      "source": "asn"
+    },
     "195.209.80.0/24": {
       "asn": 34879,
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
         "ru-antiddos",
-        "shops",
-        "streaming"
+        "shops"
       ],
       "source": "asn"
     },
@@ -14003,7 +14026,6 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "gosuslugi",
         "health-extra",
         "misc-extra",
         "shops",
@@ -14028,12 +14050,9 @@
     },
     "195.209.83.0/24": {
       "asn": 34879,
-      "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
+      "as_name": "NGENIX — основной российский CDN банков, медиа и ритейла",
       "cc": "RU",
-      "services": [
-        "health-extra",
-        "misc-extra"
-      ],
+      "services": [],
       "source": "asn"
     },
     "195.209.85.0/24": {
@@ -14055,7 +14074,6 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "brokers",
         "gosuslugi"
       ],
       "source": "asn"
@@ -14065,8 +14083,7 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "brokers",
-        "gosuslugi"
+        "brokers"
       ],
       "source": "asn"
     },
@@ -14082,6 +14099,7 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
+        "brokers",
         "rustore"
       ],
       "source": "asn"
@@ -15035,6 +15053,8 @@
       "services": [
         "avia",
         "delivery-extra",
+        "health-extra",
+        "misc-extra",
         "mobile",
         "nalog",
         "shops",
@@ -15118,6 +15138,8 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
+        "avia",
+        "gosuslugi",
         "health-extra",
         "mobile",
         "nalog",
@@ -15139,6 +15161,7 @@
       "cc": "RU",
       "services": [
         "gosuslugi",
+        "mobile",
         "ru-antiddos"
       ],
       "source": "asn"
@@ -15318,6 +15341,15 @@
       ],
       "source": "dns"
     },
+    "213.33.155.164/32": {
+      "asn": 3216,
+      "as_name": "SOVAM-AS - PJSC _Vimpelcom_, RU",
+      "cc": "RU",
+      "services": [
+        "shops"
+      ],
+      "source": "dns"
+    },
     "213.59.197.5/32": {
       "asn": 12389,
       "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
@@ -15433,15 +15465,6 @@
       "source": "dns"
     },
     "213.87.45.211/32": {
-      "asn": 13174,
-      "as_name": "MTSNet - MTS PJSC, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
-    },
-    "213.87.46.240/32": {
       "asn": 13174,
       "as_name": "MTSNet - MTS PJSC, RU",
       "cc": "RU",
@@ -16173,42 +16196,6 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
-    },
-    "217.118.87.21/32": {
-      "asn": 16345,
-      "as_name": "BEE-AS - PJSC _Vimpelcom_, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
-    },
-    "217.118.87.98/32": {
-      "asn": 16345,
-      "as_name": "BEE-AS - PJSC _Vimpelcom_, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
-    },
-    "217.118.87.119/32": {
-      "asn": 16345,
-      "as_name": "BEE-AS - PJSC _Vimpelcom_, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
-    },
-    "217.118.87.127/32": {
-      "asn": 16345,
-      "as_name": "BEE-AS - PJSC _Vimpelcom_, RU",
-      "cc": "RU",
-      "services": [
-        "mobile"
-      ],
-      "source": "dns"
     },
     "217.174.188.0/22": {
       "asn": 47764,
