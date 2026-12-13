@@ -73,6 +73,28 @@ class RouteLoadTests(unittest.TestCase):
                 with self.subTest(tiers=tiers, telegram=str(subnet)):
                     self.assertFalse(any(subnet.overlaps(n) for n in networks))
 
+    def test_service_exports_exclude_global_dns_vercel_and_local_arpa(self):
+        forbidden = [ipaddress.ip_network(value) for value in (
+            '1.1.1.1/32', '1.0.0.1/32', '8.8.8.8/32', '8.8.4.4/32',
+            '9.9.9.9/32', '76.76.21.21/32')]
+        services = catalog.load_catalog()
+        prefixes = builder.curated_prefixes(catalog.load_prefixes(),
+                                            set(refresh.load_asn_expand()))
+        domain_ips = catalog.load_domain_ips()
+        for tiers in (catalog.TIERS, ('core',)):
+            domains, cidrs = builder.build(services, prefixes, tiers)
+            self.assertFalse(any(d.endswith(catalog.LOCAL_SUFFIXES) for d in domains))
+            routes = builder.snapshot_routes(domains, cidrs, domain_ips)
+            networks = [ipaddress.ip_network(value) for value in routes]
+            for subnet in forbidden:
+                with self.subTest(tiers=tiers, forbidden=str(subnet)):
+                    self.assertFalse(any(subnet.overlaps(n) for n in networks))
+        core_domains, _ = builder.build(services, prefixes, ('core',))
+        for mnc in ('001', '002', '011', '020', '099'):
+            host = f'epdg.epc.mnc{mnc}.mcc250.pub.3gppnetwork.org'
+            self.assertIn(host, core_domains)
+            self.assertTrue(domain_ips.get(host), host)
+
     def test_manual_catalog_routes_survive_external_and_country_filters(self):
         manual = catalog.Service(id='manual', title='Manual', tier='core', category='custom',
                                  category_title='Custom', domains=['custom.example'],

@@ -190,6 +190,7 @@ bitrix24.ru
 biz.vk.com
 bl.rutube.ru
 bmstu.ru
+boards.yandex.ru
 boomstream.com
 boxberry.ru
 bristol.ru
@@ -309,6 +310,7 @@ disk.yandex.ru
 dixy.ru
 dl-ru.hasslecdn.com
 dl.hasslecdn.com
+dnevnik.mos.ru
 dnevnik.ru
 dns-shop.ru
 docdoc.ru
@@ -373,6 +375,11 @@ emias.info
 emias.mos.ru
 emspost.ru
 energogarant.ru
+epdg.epc.mnc001.mcc250.pub.3gppnetwork.org
+epdg.epc.mnc002.mcc250.pub.3gppnetwork.org
+epdg.epc.mnc011.mcc250.pub.3gppnetwork.org
+epdg.epc.mnc020.mcc250.pub.3gppnetwork.org
+epdg.epc.mnc099.mcc250.pub.3gppnetwork.org
 epgu.gosuslugi.ru
 er-telecom.ru
 es.pfrf.ru
@@ -574,6 +581,7 @@ kmpay.ru
 kolesa.ru
 kommersant.ru
 kontur.ru
+korabli.su
 kp.ru
 krasnoeibeloe.ru
 kremlin.ru
@@ -598,6 +606,7 @@ lemanapro.ru
 lenta.com
 lenta.ru
 leroymerlin.ru
+lesta.ru
 letu.ru
 level.travel
 life.ru
@@ -1285,6 +1294,7 @@ strm.yandex.net
 strm.yandex.ru
 studio.rutube.ru
 sub.nspk.ru
+sudrf.ru
 sun1.userapi.com
 sun2.userapi.com
 sun6.userapi.com
@@ -1304,6 +1314,8 @@ t2.ru
 tabletka.ru
 takzdorovo.ru
 tamtam.chat
+tanki.su
+tanksblitz.ru
 tass.ru
 tatneft.ru
 tattelecom.ru
