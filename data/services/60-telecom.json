@@ -5,7 +5,7 @@
   "services": [
     {
       "id": "mobile",
-      "title": "Мобильные операторы, ЛК, оплата и Mobile ID",
+      "title": "Мобильные операторы, ЛК, оплата, Mobile ID и Wi-Fi Calling (VoWiFi)",
       "tier": "core",
       "domains": [
         "api.beeline.ru",
@@ -14,6 +14,11 @@
         "api.t2.ru",
         "auth.ssl.mts.ru",
         "beeline.ru",
+        "epdg.epc.mnc001.mcc250.pub.3gppnetwork.org",
+        "epdg.epc.mnc002.mcc250.pub.3gppnetwork.org",
+        "epdg.epc.mnc011.mcc250.pub.3gppnetwork.org",
+        "epdg.epc.mnc020.mcc250.pub.3gppnetwork.org",
+        "epdg.epc.mnc099.mcc250.pub.3gppnetwork.org",
         "he-mc.t2.ru",
         "he-mc.tele2.ru",
         "id.mts.ru",
