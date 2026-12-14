@@ -92,6 +92,8 @@ https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/do
 3. Сгенерируйте `.vpn`-файл или QR-код — **правила раздельного туннелирования сохранятся внутри профиля**.
 4. Отправьте профиль близким: после импорта у них всё заработает сразу.
 
+Если при раздаче появляется `ErrorCode: 300`, пустой экран без QR-кода или спиннер зависает на загрузке — см. [разбор и решение проблем с «Поделиться» и SSH](docs/share-troubleshooting.md).
+
 ## 📦 Что внутри
 
 В каталоге **14 категорий** и **71 проверенный сервис** (подробный состав с точными числами — в [описании последнего релиза](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest) и папке [data/services/](data/services/)):
