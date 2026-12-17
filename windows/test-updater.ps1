@@ -232,18 +232,18 @@ try {
 
     # End-to-end migration from domain keys to a minimal union of actual routes.
     $routeList = [pscustomobject]@{
-        Domains = @('inside.example','same.example','adjacent.example','lost.example','snapshot.example','missing.example')
+        Domains = @('inside.example','same.example','adjacent.example','lost.example','snapshot.example','geodns.example','missing.example')
         Cidrs = @('5.255.0.0/16')
-        DomainAddresses = @{'snapshot.example'=@('9.9.9.9'); 'inside.example'=@('4.4.4.4')}
+        DomainAddresses = @{'snapshot.example'=@('9.9.9.9'); 'geodns.example'=@('5.255.2.1')}
     }
     $routeDns = [pscustomobject]@{
-        Addresses = @{'inside.example'=@('5.255.1.1'); 'same.example'=@('1.1.1.0'); 'adjacent.example'=@('1.1.1.0','1.1.1.1')}
+        Addresses = @{'inside.example'=@('5.255.1.1'); 'same.example'=@('1.1.1.0'); 'adjacent.example'=@('1.1.1.0','1.1.1.1'); 'geodns.example'=@('4.4.4.4')}
         PreviousAddresses = @{'lost.example'=@('8.8.8.8'); 'removed.example'=@('4.4.4.4')}
     }
     $oldSites = @{'manual.example'=@('7.7.7.7'); 'lost.example'=@('8.8.4.4'); 'snapshot.example'=@(); 'inside.example'=@('4.4.4.4')}
     $plan = Get-ManagedRoutePlan $routeList $routeDns $oldSites $routeList.Domains
     Assert-True (($plan.Entries -join ',') -ceq '1.1.1.0/31,5.255.0.0/16,8.8.8.8/32,9.9.9.9/32') 'Compaction changed coverage or retained stale/removed DNS'
-    Assert-True ($plan.UnresolvedDomainCount -eq 1 -and $plan.RemovedRouteCount -eq 3) 'Compaction accounting failed'
+    Assert-True ($plan.UnresolvedDomainCount -eq 1 -and $plan.RemovedRouteCount -eq 4) 'Compaction accounting failed'
     $migrated = Get-DesiredSites $oldSites $routeList.Domains $plan.Entries
     Assert-True ($migrated.Count -eq 5 -and $migrated['manual.example'][0] -eq '7.7.7.7') 'Migration lost manual settings'
     Assert-True (-not $migrated.ContainsKey('inside.example') -and -not $migrated.ContainsKey('missing.example')) 'Migration left domain keys or empty routes'
