@@ -835,9 +835,18 @@ function Get-ManagedRoutePlan($List, $Dns, $Current, [string[]]$PreviousManaged)
     $domainAddresses = @{}
     $unresolved = 0
     foreach ($domain in $List.Domains) {
-        $sources = @($Dns.Addresses, $Dns.PreviousAddresses)
-        if ($owned.Contains($domain)) { $sources += $Current }
-        $sources += $List.DomainAddresses
+        $isYouTubeIngest = $YouTubeIngestDirect -and ($YouTubeIngestDomains -contains $domain)
+        if ($isYouTubeIngest) {
+            $sources = @($Dns.Addresses, $Dns.PreviousAddresses)
+            if ($owned.Contains($domain)) { $sources += $Current }
+            $sources += $List.DomainAddresses
+        } else {
+            # При активном VPN системный DNS отдаёт зарубежные GeoDNS-ноды
+            # (например, CDN-статика -> CZ/SE или CloudFront). Проверенный снимок
+            # из списка приоритетнее, чтобы не слать зарубежный PoP напрямую.
+            $sources = @($List.DomainAddresses, $Dns.Addresses, $Dns.PreviousAddresses)
+            if ($owned.Contains($domain)) { $sources += $Current }
+        }
         $ips = @()
         foreach ($sourceAddresses in $sources) {
             if (-not $sourceAddresses.ContainsKey($domain)) { continue }
