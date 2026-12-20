@@ -2,8 +2,8 @@
   "version": 1,
   "updated": "2026-12-20",
   "asn_table": "https://iptoasn.com/data/ip2asn-v4.tsv.gz",
-  "resolved": 1479,
-  "total": 1577,
+  "resolved": 1481,
+  "total": 1579,
   "domains": {
     "100ballnik.com": [
       "185.178.208.151"
@@ -4573,6 +4573,10 @@
     "sutochno.ru": [
       "194.190.0.245"
     ],
+    "svoygame.com": [
+      "104.21.51.109",
+      "172.67.179.126"
+    ],
     "svyaznoy.ru": [
       "91.199.80.126",
       "91.199.80.127"
@@ -5347,6 +5351,10 @@
     ],
     "www.sberbank.ru": [
       "84.252.149.206"
+    ],
+    "www.svoygame.com": [
+      "104.21.51.109",
+      "172.67.179.126"
     ],
     "www.tbank.ru": [
       "132.243.177.54",

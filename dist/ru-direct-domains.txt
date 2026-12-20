@@ -1306,6 +1306,7 @@ support.kripmine.ru
 surgutneftegaz.ru
 surveys.yandex.ru
 sutochno.ru
+svoygame.com
 svyaznoy.ru
 sync.browser.yandex.net
 synerdocs.ru
@@ -1504,6 +1505,7 @@ www.rustore.ru
 www.rutube.ru
 www.sberbank.com
 www.sberbank.ru
+www.svoygame.com
 www.tbank.ru
 www.tinkoff.ru
 www.tns-counter.ru

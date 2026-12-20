@@ -13,7 +13,7 @@
 - **Источники и сборка (`data/`, `config/`, `tools/`, `dist/`):**
   - `data/services/*.json` — курируемый каталог российских сервисов; `config/asn-expand.json` и `config/external-sources.json` — правила расширения подсетей и внешних списков.
   - Сборка `python3 tools/build_ru_direct.py` формирует артефакты в `dist/` (`amnezia-ru-direct.json`, `amnezia-ru-direct-ip.json`, `amnezia-ru-direct-lite.json`, `ru-direct-domains.txt`, `ru-direct-ipv4.txt`, `happ-ru-direct.json`, `wg-allowed-ips.txt`, `manifest.json`).
-  - Жёсткий потолок основной сборки — **до 1000 публичных маршрутов**; закоммиченные файлы в `dist/` обязаны побайтово совпадать с результатом `tools/build_ru_direct.py` (иначе упадёт CI `validate.yml`).
+  - Жёсткий потолок основной сборки — **до 1450 публичных маршрутов**. Закоммиченные файлы в `dist/` обязаны побайтово совпадать с результатом `tools/build_ru_direct.py` (иначе упадёт CI `validate.yml`).
 - **Windows (`windows/*.ps1`):**
   - ⛔ **Все файлы `windows/*.ps1` обязаны сохраняться в UTF-8 с BOM (`\xef\xbb\xbf`)** — без BOM Windows PowerShell 5.1 читает кириллицу как ANSI и ломает парсинг (проверяется в CI).
 - **macOS (`macos/`):**
