@@ -127,6 +127,28 @@
       "cidrs": []
     },
     {
+      "id": "radio",
+      "title": "Российское онлайн-радио",
+      "tier": "core",
+      "domains": [
+        "chanson.hostingradio.ru",
+        "dfm.hostingradio.ru",
+        "dorognoe.hostingradio.ru",
+        "emgregion.hostingradio.ru",
+        "ep128.hostingradio.ru",
+        "hitfm.hostingradio.ru",
+        "hostingradio.ru",
+        "icecast-newradio.cdnvideo.ru",
+        "maximum.hostingradio.ru",
+        "nashe1.hostingradio.ru",
+        "radio-holding.ru",
+        "radio-srv1.11one.ru",
+        "retroserver.streamr.ru",
+        "rusradio.hostingradio.ru"
+      ],
+      "cidrs": []
+    },
+    {
       "id": "media-extra",
       "title": "Прочие медиа и развлечения",
       "tier": "extended",

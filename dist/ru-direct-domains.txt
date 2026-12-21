@@ -65,6 +65,7 @@ an.yandex.ru
 antibot.wildberries.ru
 anywayanyday.com
 api-eu.grnd.gg
+api-m.rustore.ru
 api-maps.yandex.ru
 api-test-eu.grnd.gg
 api-test.grnd.gg
@@ -222,6 +223,7 @@ cdn.grnd.gg
 cdn.grndgg.ru
 cdn.myarena.ru
 cdn.sberbank.ru
+cdn.svoygame.com
 cdn.t-bank-app.ru
 cdn.t-static.ru
 cdn.tbank.ru
@@ -236,6 +238,7 @@ cdnvideo.ru
 centrifugo.arsen-support.ru
 certs.yoomoney.ru
 championat.com
+chanson.hostingradio.ru
 check.ddos-guard.net
 check.yandex.ru
 checkout.ozon.ru
@@ -295,6 +298,7 @@ deti.mail.ru
 detmir.ru
 dev.rustore.ru
 dev.vk.com
+dfm.hostingradio.ru
 dhl.ru
 diadoc.ru
 dialogs.yandex.ru
@@ -326,6 +330,7 @@ domofond.ru
 domrf.ru
 domrfbank.ru
 domru.ru
+dorognoe.hostingradio.ru
 dostavista.ru
 dostavka.yandex.ru
 download.cdn.yandex.net
@@ -371,10 +376,12 @@ eltex-co.ru
 eltex.ru
 emcmos.ru
 emex.ru
+emgregion.hostingradio.ru
 emias.info
 emias.mos.ru
 emspost.ru
 energogarant.ru
+ep128.hostingradio.ru
 epdg.epc.mnc001.mcc250.pub.3gppnetwork.org
 epdg.epc.mnc002.mcc250.pub.3gppnetwork.org
 epdg.epc.mnc011.mcc250.pub.3gppnetwork.org
@@ -496,8 +503,10 @@ henderson.ru
 hh.ru
 hhcdn.ru
 hi-tech.mail.ru
+hitfm.hostingradio.ru
 holodilnik.ru
 homecredit.ru
+hostingradio.ru
 hotellook.ru
 hotels.ru
 hse.ru
@@ -506,6 +515,7 @@ i.bspb.ru
 i.tochka.com
 iam.api.cloud.yandex.net
 ib.psbank.ru
+icecast-newradio.cdnvideo.ru
 id.alfabank.ru
 id.easyx.ru
 id.mts.ru
@@ -659,6 +669,7 @@ max.gosuslugi.ru
 max.ru
 maxim-service.ru
 maximonline.ru
+maximum.hostingradio.ru
 mc.yandex.com
 mc.yandex.md
 mc.yandex.ru
@@ -754,6 +765,7 @@ nalog.gov.ru
 nalog.ru
 nanocad.ru
 napopravku.ru
+nashe1.hostingradio.ru
 nashekino.ru
 naydex.net
 netbynet.ru
@@ -761,6 +773,7 @@ netology.ru
 news.mail.ru
 news.ru
 news.yandex.ru
+nexus-external.rustore.ru
 ng.ru
 ngenix.net
 ngs.ru
@@ -937,6 +950,8 @@ qrator.net
 quasar.yandex.ru
 r7-office.ru
 rabota.ru
+radio-holding.ru
+radio-srv1.11one.ru
 radiomayak.ru
 raiffeisen.ru
 rambler.ru
@@ -965,6 +980,7 @@ reshu.ru
 reshuege.ru
 reso.ru
 respect-shoes.ru
+retroserver.streamr.ru
 rfpl.org
 rg.ru
 rggu.ru
@@ -1016,6 +1032,7 @@ rusal.ru
 rusfootball.info
 ruskino.ru
 rusprofile.ru
+rusradio.hostingradio.ru
 russia-1.ru
 russia-24.ru
 russia.tv
