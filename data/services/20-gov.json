@@ -29,6 +29,7 @@
         "pgu.spb.ru",
         "pos.gosuslugi.ru",
         "sign-sdk.gosuslugi.ru",
+        "static.gosuslugi.ru",
         "uslugi.tatarstan.ru",
         "www.gosuslugi.ru"
       ],
@@ -43,9 +44,11 @@
       "domains": [
         "data.nalog.ru",
         "egrul.nalog.ru",
+        "kkt-online.nalog.ru",
         "lkfl.nalog.ru",
         "lkfl2.nalog.ru",
         "lkip.nalog.ru",
+        "lkip2.nalog.ru",
         "lknpd.nalog.ru",
         "lkul.nalog.ru",
         "nalog.gov.ru",
@@ -53,6 +56,7 @@
         "npd.nalog.ru",
         "ofd.nalog.ru",
         "pb.nalog.ru",
+        "rmsp.nalog.ru",
         "service.nalog.ru",
         "www.nalog.gov.ru"
       ],
@@ -131,6 +135,7 @@
         "mnr.gov.ru",
         "mvd.ru",
         "obrnadzor.gov.ru",
+        "pd.rkn.gov.ru",
         "pfr.gov.ru",
         "pfrf.ru",
         "pgu.mos.ru",

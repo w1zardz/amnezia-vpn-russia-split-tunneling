@@ -1,31 +1,31 @@
 {
-  "built": "2026-12-24",
+  "built": "2026-12-25",
   "selection_policy": "reviewed-catalog",
   "services": 72,
   "core_services": 59,
-  "domains": 1596,
-  "cidrs": 1211,
-  "addresses": 912184,
-  "entries": 2807,
-  "lite_domains": 1175,
+  "domains": 1601,
+  "cidrs": 1212,
+  "addresses": 912185,
+  "entries": 2813,
+  "lite_domains": 1179,
   "lite_cidrs": 910,
-  "lite_entries": 2085,
-  "ip_entries": 1211,
+  "lite_entries": 2089,
+  "ip_entries": 1212,
   "routing": {
     "full": {
-      "candidates": 4343,
-      "unique": 2844,
-      "compacted": 1211,
-      "redundant": 3132
+      "candidates": 4354,
+      "unique": 2846,
+      "compacted": 1212,
+      "redundant": 3142
     },
     "lite": {
-      "candidates": 3424,
-      "unique": 2268,
+      "candidates": 3433,
+      "unique": 2269,
       "compacted": 910,
-      "redundant": 2514
+      "redundant": 2523
     }
   },
-  "allowed_ips": 10920,
+  "allowed_ips": 10924,
   "prefix_snapshot": 2144,
   "personal_domains": 0,
   "personal_cidrs": 0,
@@ -33,15 +33,15 @@
   "external_domains_dropped": 0,
   "external_roots": 0,
   "external_roots_dropped": 0,
-  "domains_with_ips": 1415,
-  "lite_domains_with_ips": 1041,
+  "domains_with_ips": 1420,
+  "lite_domains_with_ips": 1045,
   "sha256": {
-    "amnezia-ru-direct.json": "db025544c64da11ab373e5c528ac2525d1932ec08350e5f285e03e44cbe7f55e",
-    "amnezia-ru-direct-lite.json": "7f42f04446358a452e93f1684fe63cd1af1d03dfe94dbda0777718cc75c90bce",
-    "amnezia-ru-direct-ip.json": "4abda6747cb8004740d1fed51b52a7df6b05b406653b666927324da2be54f637",
-    "ru-direct-domains.txt": "b72c930216bd2117753de3355a572516b877e4689a046fb308df4b7e2fab41e4",
-    "ru-direct-ipv4.txt": "b43d90546e220b8f657f27b07d168896163881cc75d4220d3175d308c76db43f",
-    "wg-allowed-ips.txt": "2558817060a05331310ac777499a62304bfba1dff420e9f48446e3934c4596f5",
-    "happ-ru-direct.json": "f3647c9551d7d4e7b67b9e74baa32f0e018f07b7d66b4303abea551e1e91a5b5"
+    "amnezia-ru-direct.json": "c728df2dab81278b153d4dfc221933508cbc55639183b81e5cac74052d4c8828",
+    "amnezia-ru-direct-lite.json": "c3a4331b35a5183a524e2901bc321f399880ea97c25aa500ab2df223a264f2ba",
+    "amnezia-ru-direct-ip.json": "44a9c5838d35ddee685767589dad1d747c4f8802e92295a4ad5954f115e46f8f",
+    "ru-direct-domains.txt": "9aecc11afb42b8e31db7f02f4d0fc8127ee6c29377b5129d7d0606fa755e5be7",
+    "ru-direct-ipv4.txt": "8669894a9444a78c3017a6e34498e774d908e429074393c863c345a4627b4932",
+    "wg-allowed-ips.txt": "fe33a6d7a50a47f0c3d00503c41281ae9c829c17b53e07f1b5a942ef3c1a9526",
+    "happ-ru-direct.json": "1a688a13d4f87e40feb5639e9eb23f516dc5a1916b7cb3e734eb943ce75bea08"
   }
 }

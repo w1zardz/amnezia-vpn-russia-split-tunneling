@@ -585,6 +585,7 @@ kino.mail.ru
 kinopoisk.ru
 kinorium.com
 kion.ru
+kkt-online.nalog.ru
 kmgo.su
 kmine.ru
 kmpay.ru
@@ -631,6 +632,7 @@ lk.t2.ru
 lkfl.nalog.ru
 lkfl2.nalog.ru
 lkip.nalog.ru
+lkip2.nalog.ru
 lknpd.nalog.ru
 lkul.nalog.ru
 lockbox.api.cloud.yandex.net
@@ -886,6 +888,7 @@ payments.sberbank.ru
 paysecure.ru
 payselection.com
 pb.nalog.ru
+pd.rkn.gov.ru
 pedsovet.su
 perekrestok.ru
 petersburgedu.ru
@@ -990,6 +993,7 @@ ria.ru
 rigla.ru
 rkn.gov.ru
 rlsnet.ru
+rmsp.nalog.ru
 rncb.ru
 rnkb.ru
 robokassa.com
@@ -1288,6 +1292,7 @@ static-maps.yandex.ru
 static.avito.ru
 static.cdn-cian.ru
 static.cdngrand.com
+static.gosuslugi.ru
 static.okko.tv
 static.ozone.ru
 static.rustore.ru
