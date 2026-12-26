@@ -1,6 +1,6 @@
 # AGENTS.md — amnezia-split-route-sync
 
-> Ревизия 28.11.2026. Правила проекта и инварианты сборки ведутся в [CLAUDE.md](CLAUDE.md).
+> Правила проекта и сборки ведутся в [CLAUDE.md](CLAUDE.md). Для AmneziaWG выпускай [отдельный гостевой профиль на каждое устройство](docs/iphone-amneziawg.md).
 
 ## Перед работой
 
