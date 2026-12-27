@@ -1,32 +1,32 @@
 {
-  "built": "2026-12-26",
+  "built": "2026-12-27",
   "selection_policy": "reviewed-catalog",
   "services": 72,
   "core_services": 59,
   "domains": 1601,
-  "cidrs": 1316,
-  "addresses": 913571,
-  "entries": 2917,
+  "cidrs": 1312,
+  "addresses": 913567,
+  "entries": 2913,
   "lite_domains": 1179,
-  "lite_cidrs": 1006,
-  "lite_entries": 2185,
-  "ip_entries": 1316,
+  "lite_cidrs": 1003,
+  "lite_entries": 2182,
+  "ip_entries": 1312,
   "routing": {
     "full": {
-      "candidates": 4711,
-      "unique": 3063,
-      "compacted": 1316,
-      "redundant": 3395
+      "candidates": 4703,
+      "unique": 3053,
+      "compacted": 1312,
+      "redundant": 3391
     },
     "lite": {
-      "candidates": 3736,
-      "unique": 2443,
-      "compacted": 1006,
-      "redundant": 2730
+      "candidates": 3729,
+      "unique": 2434,
+      "compacted": 1003,
+      "redundant": 2726
     }
   },
-  "allowed_ips": 11524,
-  "prefix_snapshot": 2209,
+  "allowed_ips": 11519,
+  "prefix_snapshot": 2197,
   "personal_domains": 0,
   "personal_cidrs": 0,
   "external_domains": 0,
@@ -36,12 +36,12 @@
   "domains_with_ips": 1420,
   "lite_domains_with_ips": 1045,
   "sha256": {
-    "amnezia-ru-direct.json": "8153c7d0bcf400dad93c5b815257c5961ffc74bcdc18e2e9b09afc0db8f4cf12",
-    "amnezia-ru-direct-lite.json": "256a63fbf1d99ad7d637607608c2baa345a854c713d80b7a8ead733d763004f1",
-    "amnezia-ru-direct-ip.json": "efd58e2530eec5ac480463e736627d817851b1315bd424a3876f94a2b361c730",
+    "amnezia-ru-direct.json": "8555210cd96c68fa3e4435ff711980ec1bdf061bab330e99641e0a0d1c3304aa",
+    "amnezia-ru-direct-lite.json": "e7f77f906df9d22cdfdb5cc7d63db2ade4bbc3d106dc3c7b797af7c60f3cf22d",
+    "amnezia-ru-direct-ip.json": "ff75226f7384abb2a2be2286fa9ab64e9c88d713e348f330824cfaf3a300b559",
     "ru-direct-domains.txt": "9aecc11afb42b8e31db7f02f4d0fc8127ee6c29377b5129d7d0606fa755e5be7",
-    "ru-direct-ipv4.txt": "bef7486475bd9717064df46adc71edec1e9e735cb950c838665fbdf2847ef188",
-    "wg-allowed-ips.txt": "a3db66d69fab7a4b570cb9e2972dae7cccbac7fa6d08596b0497c946935c450c",
-    "happ-ru-direct.json": "edac4133d0812df2bfb283633d508c92e85576e29f1a6bda9c65a4292ec99c3a"
+    "ru-direct-ipv4.txt": "1c43ea7b2813f270a81d32b02a5025f395a9ffe7b111235214cccedbe47835d2",
+    "wg-allowed-ips.txt": "0f2079655a1d79129513038a58229f4b1f7d7540d16692f081653fccd7fb33e8",
+    "happ-ru-direct.json": "93e89006ad58d48d24012a25c16a3265b43a59a125e4fc994af8564081a136e0"
   }
 }
