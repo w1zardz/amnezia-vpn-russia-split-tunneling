@@ -724,6 +724,7 @@ impl PlatformBackend for MacosBackend {
         let lock_path = state_dir.join("update.lock");
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)?;
@@ -1183,7 +1184,7 @@ impl PlatformBackend for MacosBackend {
     ) -> Result<()> {
         let gui_pids = pgrep_exact("AmneziaVPN")?;
         let tun_running = !pgrep_exact("amneziawg-go")?.is_empty();
-        if !gui_pids.is_empty() != session.gui_running || tun_running != session.connected {
+        if gui_pids.is_empty() == session.gui_running || tun_running != session.connected {
             return Err(AppError::SessionChanged(
                 "состояние AmneziaVPN изменилось во время подготовки; повторите запуск".to_string(),
             ));

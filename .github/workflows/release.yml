@@ -237,11 +237,13 @@ jobs:
 
       - name: Refresh BGP prefixes
         if: github.event_name == 'schedule' || inputs.refresh_prefixes
-        run: "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" refresh-prefixes
+        run: |
+          "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" refresh-prefixes
 
       - name: Resolve domain IPs
         if: github.event_name != 'push'
-        run: "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" resolve-domains
+        run: |
+          "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" resolve-domains
 
       - name: Rebuild and verify dist artifacts
         run: |
