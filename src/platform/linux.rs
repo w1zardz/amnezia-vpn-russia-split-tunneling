@@ -243,13 +243,9 @@ fn is_linux_tunnel_active(procs: &[LinuxProc]) -> bool {
             }
         }
     }
-    if query_daemon_socket(r#"{"type":"status"}"#)
+    query_daemon_socket(r#"{"type":"status"}"#)
         .and_then(|reply| reply.get("connected").and_then(|v| v.as_bool()))
         == Some(true)
-    {
-        return true;
-    }
-    false
 }
 
 fn is_gui_running(procs: &[LinuxProc]) -> Vec<u32> {
