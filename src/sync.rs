@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::is_strict_ascii_hostname;
 use crate::error::{AppError, Result};
 use crate::ipv4::{
-    Ipv4Cidr, MAX_ADDRESSES, MIN_PREFIXLEN, PRIVATE_SUBNET_RANGES, collapse_cidrs, is_global_ipv4,
-    parse_canonical_ipv4,
+    Ipv4Cidr, MAX_ADDRESSES, MIN_PREFIXLEN, PRIVATE_SUBNET_RANGES, carve_protected_ips,
+    collapse_cidrs, is_global_ipv4, parse_canonical_ipv4,
 };
 use crate::qt::assert_qt_codec;
 use crate::util::{atomic_write_private, http_get, json_bytes, strip_utf8_bom};
@@ -356,7 +356,14 @@ pub fn parse_import_list(
         if let Some(single) = entry.get("ip").and_then(|v| v.as_str()) {
             raw_ips.push(single.to_string());
         }
-        let public_ips = filter_public_ipv4_strings(&raw_ips);
+        let public_ips: Vec<String> = filter_public_ipv4_strings(&raw_ips)
+            .into_iter()
+            .filter(|s| {
+                parse_canonical_ipv4(s)
+                    .map(|ip| !protected_ips.contains(&ip))
+                    .unwrap_or(false)
+            })
+            .collect();
         if !public_ips.is_empty() {
             snapshot_addresses.insert(value, public_ips);
         }
@@ -369,7 +376,8 @@ pub fn parse_import_list(
         )));
     }
 
-    let collapsed = collapse_cidrs(networks);
+    let carved = carve_protected_ips(networks, protected_ips);
+    let collapsed = collapse_cidrs(carved);
     if !(MIN_ROUTES..=MAX_ROUTES).contains(&collapsed.len()) {
         return Err(AppError::Update(format!(
             "подозрительное число маршрутов: {} (допустимо {MIN_ROUTES}..{MAX_ROUTES})",
@@ -559,7 +567,14 @@ pub fn compute_compacted_route_plan(
 
         let mut chosen_ips = Vec::new();
         for src_opt in sources.into_iter().flatten() {
-            let clean = filter_public_ipv4_strings(src_opt);
+            let clean: Vec<String> = filter_public_ipv4_strings(src_opt)
+                .into_iter()
+                .filter(|s| {
+                    parse_canonical_ipv4(s)
+                        .map(|ip| !protected_ips.contains(&ip))
+                        .unwrap_or(false)
+                })
+                .collect();
             if !clean.is_empty() {
                 chosen_ips = clean;
                 break;
@@ -595,7 +610,8 @@ pub fn compute_compacted_route_plan(
     }
 
     let input_route_count = networks.len();
-    let collapsed = collapse_cidrs(networks);
+    let carved = carve_protected_ips(networks, protected_ips);
+    let collapsed = collapse_cidrs(carved);
     if collapsed.len() > MAX_EFFECTIVE_ROUTES_CLIENT {
         return Err(AppError::Update(format!(
             "После DNS осталось {} маршрутов (лимит {MAX_EFFECTIVE_ROUTES_CLIENT}). Используйте --lite; настройки не изменены.",

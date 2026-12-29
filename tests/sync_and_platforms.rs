@@ -14,6 +14,7 @@ use amnezia_route_sync::bootstrap::{
     run_render_bootstrap,
 };
 use amnezia_route_sync::error::{AppError, Result};
+use amnezia_route_sync::ipv4::Ipv4Cidr;
 use amnezia_route_sync::platform::common::{
     SMB_MARK, SmbPatchOutcome, WatchWake, apply_linux_conf_routing_state,
     build_macos_launch_agent_plist, hash_linux_conf_servers_section,
@@ -591,11 +592,25 @@ fn windows_dns_compaction_prepared_plan_and_protected_ips() {
     let raw_text = String::from_utf8(json_bytes(&entries).unwrap()).unwrap();
     fs::write(&list_path, &raw_text).unwrap();
 
-    // Protected IP guard rejects covering list
+    // Protected IP guard carves out /32 from covering subnets and domain snapshots without failing
     let prot_file = tmp.path().join("protected-ips.json");
-    fs::write(&prot_file, r#"{"protected_ips":["5.255.10.20"]}"#).unwrap();
+    fs::write(
+        &prot_file,
+        r#"{"protected_ips":["5.255.10.20","109.207.1.97"]}"#,
+    )
+    .unwrap();
     let prot_set = load_protected_ips(&prot_file).unwrap();
-    assert!(parse_import_list(&raw_text, "win_list", &prot_set).is_err());
+    let carved_parsed = parse_import_list(&raw_text, "win_list", &prot_set).unwrap();
+    assert!(!carved_parsed.domain_addresses.contains_key("gosuslugi.ru"));
+    let carved_nets: Vec<Ipv4Cidr> = carved_parsed
+        .cidrs
+        .iter()
+        .map(|c| Ipv4Cidr::parse_strict(c).unwrap())
+        .collect();
+    let protected_host: std::net::Ipv4Addr = "5.255.10.20".parse().unwrap();
+    let neighbor_host: std::net::Ipv4Addr = "5.255.10.21".parse().unwrap();
+    assert!(!carved_nets.iter().any(|n| n.contains_addr(protected_host)));
+    assert!(carved_nets.iter().any(|n| n.contains_addr(neighbor_host)));
 
     // Clean parse
     let mut parsed = parse_import_list(&raw_text, "win_list", &BTreeSet::new()).unwrap();

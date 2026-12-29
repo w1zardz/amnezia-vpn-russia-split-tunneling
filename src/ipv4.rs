@@ -356,6 +356,30 @@ pub fn collapse_checked(networks: impl IntoIterator<Item = Ipv4Cidr>) -> Result<
     Ok(collapsed)
 }
 
+/// Вырезает `protected_ips` (`/32`) из набора direct-сетей, чтобы они всегда шли через VPN.
+pub fn carve_protected_ips(
+    networks: impl IntoIterator<Item = Ipv4Cidr>,
+    protected_ips: &std::collections::BTreeSet<Ipv4Addr>,
+) -> Vec<Ipv4Cidr> {
+    let mut current: Vec<Ipv4Cidr> = networks.into_iter().collect();
+    if protected_ips.is_empty() || current.is_empty() {
+        return current;
+    }
+    for &ip in protected_ips {
+        let target = Ipv4Cidr::from_host(ip);
+        let mut next = Vec::with_capacity(current.len() + 8);
+        for net in current {
+            if net.contains_addr(ip) {
+                next.extend(net.address_exclude(target));
+            } else {
+                next.push(net);
+            }
+        }
+        current = next;
+    }
+    current
+}
+
 /// `0.0.0.0/0` минус заданные сети и `NON_ROUTABLE` — готовый список для WireGuard `AllowedIPs`.
 pub fn invert_networks(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
     let mut exclude_input = Vec::with_capacity(cidrs.len() + NON_ROUTABLE.len());
