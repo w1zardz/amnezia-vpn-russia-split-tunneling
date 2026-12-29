@@ -113,11 +113,11 @@ jobs:
             kind: windows-msvc
             target: x86_64-pc-windows-msvc
           - artifact: amnezia-route-sync-macos-universal
-            os: macos-latest
+            os: macos-15-intel
             kind: macos-universal
             target: universal
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

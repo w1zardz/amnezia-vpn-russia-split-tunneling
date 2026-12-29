@@ -548,18 +548,21 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
     let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
 
     let (user_name, _) = current_user_name_and_sid()?;
+    let user_escaped = super::xml_escape(&user_name);
+    let exe_escaped = super::xml_escape(&installed_exe.to_string_lossy());
+    let dir_escaped = super::xml_escape(&install_dir.to_string_lossy());
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
            <Triggers>\n\
              <LogonTrigger>\n\
                <Enabled>true</Enabled>\n\
-               <UserId>{user_name}</UserId>\n\
+               <UserId>{user_escaped}</UserId>\n\
              </LogonTrigger>\n\
            </Triggers>\n\
            <Principals>\n\
              <Principal id=\"Author\">\n\
-               <UserId>{user_name}</UserId>\n\
+               <UserId>{user_escaped}</UserId>\n\
                <LogonType>InteractiveToken</LogonType>\n\
                <RunLevel>LeastPrivilege</RunLevel>\n\
              </Principal>\n\
@@ -574,14 +577,12 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
            </Settings>\n\
            <Actions Context=\"Author\">\n\
              <Exec>\n\
-               <Command>{}</Command>\n\
+               <Command>{exe_escaped}</Command>\n\
                <Arguments>startup run</Arguments>\n\
-               <WorkingDirectory>{}</WorkingDirectory>\n\
+               <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
              </Exec>\n\
            </Actions>\n\
-         </Task>",
-        installed_exe.display(),
-        install_dir.display()
+         </Task>"
     );
     register_scheduled_task_xml(FAST_TASK_NAME, &xml)?;
 

@@ -59,12 +59,20 @@ fn qt_codec_windows_registry_and_linux_ini_roundtrips() {
     map.insert("avito.ru".to_string(), vec!["146.158.48.1".to_string()]);
     map.insert("2gis.ru".to_string(), vec!["91.221.37.1".to_string()]);
     map.insert("xn--80a1acny.xn--p1ai".to_string(), Vec::new());
+    // Cyrillic & non-ASCII UTF-16 code units (including low byte >= 0x80 like U+20BD '₽')
+    map.insert("госуслуги.рф".to_string(), vec!["109.207.1.97".to_string()]);
+    map.insert("тест-₽.рф".to_string(), Vec::new());
 
     let win_bytes = encode_windows_registry_variant(&map).unwrap();
     assert_eq!(decode_windows_registry_variant(&win_bytes).unwrap(), map);
 
     let lin_str = encode_linux_ini_variant(&map).unwrap();
     assert_eq!(decode_linux_ini_variant(&lin_str).unwrap(), map);
+
+    // Corrupt / overflowed \x hex escapes must return Err cleanly without overflow panic
+    assert!(decode_linux_ini_variant(r#"@Variant(\x1000000000000000000001)"#).is_err());
+    assert!(decode_linux_ini_variant(r#"@Variant(\xfff)"#).is_err());
+    assert!(decode_linux_ini_variant(r#"@Variant(\x)"#).is_err());
 
     // Surgical Linux AmneziaVPN.conf patching preserves [Servers] byte-for-byte
     let original_ini = "\
@@ -933,11 +941,10 @@ fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
         let content = fs::read_to_string(out_boot.join(fname)).unwrap();
         assert!(!content.is_empty(), "{fname} empty");
     }
-    assert!(
-        fs::read_to_string(out_boot.join("install-windows.bat"))
-            .unwrap()
-            .contains(&dummy_sha_a)
-    );
+    let win_bat = fs::read_to_string(out_boot.join("install-windows.bat")).unwrap();
+    assert!(win_bat.contains(&dummy_sha_a));
+    assert!(win_bat.contains("$env:SELF_BAT"));
+    assert!(!win_bat.contains("'%~f0'"));
     assert!(
         fs::read_to_string(out_boot.join("install-macos.command"))
             .unwrap()

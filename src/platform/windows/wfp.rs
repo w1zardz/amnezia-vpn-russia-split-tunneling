@@ -1509,6 +1509,9 @@ pub fn run_guard_install(adapter_alias: &str, plan_only: bool) -> Result<()> {
 
     run_guard_apply(&config_path, false)?;
 
+    let exe_escaped = super::xml_escape(&target_exe.to_string_lossy());
+    let args_escaped = super::xml_escape(&format!("guard watch \"{}\"", config_path.display()));
+    let dir_escaped = super::xml_escape(&install_dir.to_string_lossy());
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
@@ -1533,15 +1536,12 @@ pub fn run_guard_install(adapter_alias: &str, plan_only: bool) -> Result<()> {
            </Settings>\n\
            <Actions Context=\"Author\">\n\
              <Exec>\n\
-               <Command>{}</Command>\n\
-               <Arguments>guard watch \"{}\"</Arguments>\n\
-               <WorkingDirectory>{}</WorkingDirectory>\n\
+               <Command>{exe_escaped}</Command>\n\
+               <Arguments>{args_escaped}</Arguments>\n\
+               <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
              </Exec>\n\
            </Actions>\n\
-         </Task>",
-        target_exe.display(),
-        config_path.display(),
-        install_dir.display()
+         </Task>"
     );
     register_scheduled_task_xml(GUARD_TASK_NAME, &xml)?;
     let _ = Command::new("schtasks.exe")

@@ -63,7 +63,8 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         "net session >nul 2>&1",
         "if errorlevel 1 (",
         "    echo Запрашиваю права администратора — нажмите «Да» в окне Windows.",
-        "    powershell -NoProfile -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"",
+        "    set \"SELF_BAT=%~f0\"",
+        "    powershell -NoProfile -Command \"Start-Process -FilePath $env:SELF_BAT -Verb RunAs\"",
         "    exit /b",
         ")",
         "",
@@ -78,7 +79,7 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         } else {
             "rem Скачиваем актуальный проверенный бинарник из GitHub Releases"
         },
-        "set \"WORK=%TEMP%\\amnezia-route-sync-bootstrap\"",
+        "set \"WORK=%TEMP%\\amnezia-route-sync-%RANDOM%-%RANDOM%\"",
         "if not exist \"%WORK%\" mkdir \"%WORK%\"",
         "set \"TARGET_BIN=%WORK%\\amnezia-route-sync.exe\"",
         "echo Скачиваю нативный клиент amnezia-route-sync с GitHub...",
@@ -100,7 +101,7 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         "echo Операция завершилась ошибкой — причина указана выше.",
         "",
         ":end",
-        "if defined WORK if exist \"%WORK%\\amnezia-route-sync.exe\" del /f /q \"%WORK%\\amnezia-route-sync.exe\" >nul 2>&1",
+        "if defined WORK if exist \"%WORK%\" rmdir /s /q \"%WORK%\" >nul 2>&1",
         "echo.",
         "pause",
         "exit /b %RESULT%",

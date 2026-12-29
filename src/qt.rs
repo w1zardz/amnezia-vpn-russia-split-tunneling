@@ -381,7 +381,7 @@ pub fn decode_linux_ini_variant(raw_value: &str) -> Result<BTreeMap<String, Vec<
                         b'A'..=b'F' => (bytes_src[i] - b'A' + 10) as u32,
                         _ => unreachable!(),
                     };
-                    val = (val << 4) | digit;
+                    val = val.saturating_mul(16).saturating_add(digit);
                     i += 1;
                 }
                 if i == start || val > 255 {

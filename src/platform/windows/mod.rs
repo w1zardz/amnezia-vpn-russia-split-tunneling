@@ -92,6 +92,14 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub(crate) fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 pub fn from_wide(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
@@ -2329,18 +2337,16 @@ fn launch_amnezia_gui_uipi_safe(exe_path: &Path, args: &[String]) -> Result<()> 
     // Запускаем через разовую задачу с LeastPrivilege, чтобы окно в трее не блокировалось UIPI.
     let (user_name, _) = current_user_name_and_sid()?;
     let temp_task = format!("Amnezia-Route-Sync-Launch-{}", std::process::id());
-    let xml_escaped_args = cmd_args
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;");
+    let xml_escaped_user = xml_escape(&user_name);
+    let xml_escaped_cmd = xml_escape(&cmd_exe.to_string_lossy());
+    let xml_escaped_args = xml_escape(&cmd_args);
 
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
            <Principals>\n\
              <Principal id=\"Author\">\n\
-               <UserId>{user_name}</UserId>\n\
+               <UserId>{xml_escaped_user}</UserId>\n\
                <LogonType>InteractiveToken</LogonType>\n\
                <RunLevel>LeastPrivilege</RunLevel>\n\
              </Principal>\n\
@@ -2352,12 +2358,11 @@ fn launch_amnezia_gui_uipi_safe(exe_path: &Path, args: &[String]) -> Result<()> 
            </Settings>\n\
            <Actions Context=\"Author\">\n\
              <Exec>\n\
-               <Command>{}</Command>\n\
+               <Command>{xml_escaped_cmd}</Command>\n\
                <Arguments>{xml_escaped_args}</Arguments>\n\
              </Exec>\n\
            </Actions>\n\
-         </Task>",
-        cmd_exe.display()
+         </Task>"
     );
 
     register_scheduled_task_xml(&temp_task, &xml)?;
@@ -2530,12 +2535,10 @@ fn build_sync_task_xml(
         args.push(sync_opts.server_index.to_string());
     }
 
-    let args_escaped = args
-        .join(" ")
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;");
+    let user_escaped = xml_escape(user_name);
+    let cmd_escaped = xml_escape(&exe_path.to_string_lossy());
+    let dir_escaped = xml_escape(&working_dir.to_string_lossy());
+    let args_escaped = xml_escape(&args.join(" "));
 
     let trigger_xml = if daily_fast_schedule {
         "<CalendarTrigger>\n\
@@ -2565,7 +2568,7 @@ fn build_sync_task_xml(
            </Triggers>\n\
            <Principals>\n\
              <Principal id=\"Author\">\n\
-               <UserId>{user_name}</UserId>\n\
+               <UserId>{user_escaped}</UserId>\n\
                <LogonType>InteractiveToken</LogonType>\n\
                <RunLevel>HighestAvailable</RunLevel>\n\
              </Principal>\n\
@@ -2581,14 +2584,12 @@ fn build_sync_task_xml(
            </Settings>\n\
            <Actions Context=\"Author\">\n\
              <Exec>\n\
-               <Command>{}</Command>\n\
+               <Command>{cmd_escaped}</Command>\n\
                <Arguments>{args_escaped}</Arguments>\n\
-               <WorkingDirectory>{}</WorkingDirectory>\n\
+               <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
              </Exec>\n\
            </Actions>\n\
-         </Task>",
-        exe_path.display(),
-        working_dir.display()
+         </Task>"
     )
 }
 
@@ -2623,7 +2624,12 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
             let abs = Path::new(src)
                 .canonicalize()
                 .map_err(|_| AppError::Update(format!("Не найден локальный источник: {src}")))?;
-            normalized_opts.source = Some(abs.to_string_lossy().into_owned());
+            let raw_abs = abs.to_string_lossy();
+            let clean_abs = match raw_abs.strip_prefix(r"\\?\") {
+                Some(rest) if !rest.starts_with(r"UNC\") => rest.to_string(),
+                _ => raw_abs.into_owned(),
+            };
+            normalized_opts.source = Some(clean_abs);
         }
     }
 

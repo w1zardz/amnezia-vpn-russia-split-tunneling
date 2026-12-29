@@ -868,11 +868,11 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
 
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
-        .status();
-    let timer_status = Command::new("systemctl")
+        .output();
+    let timer_out = Command::new("systemctl")
         .args(["--user", "enable", "--now", "amnezia-route-sync.timer"])
-        .status();
-    if timer_status.map(|s| !s.success()).unwrap_or(true) {
+        .output();
+    if timer_out.map(|o| !o.status.success()).unwrap_or(true) {
         eprintln!(
             "ПРЕДУПРЕЖДЕНИЕ: systemctl --user не активировал таймер (возможно, сессия без systemd user bus); unit-файлы записаны в {}",
             systemd_dir.display()
@@ -897,10 +897,10 @@ pub fn run_uninstall() -> Result<()> {
 
     let _ = Command::new("systemctl")
         .args(["--user", "disable", "--now", "amnezia-route-sync.timer"])
-        .status();
+        .output();
     let _ = Command::new("systemctl")
         .args(["--user", "stop", "amnezia-route-sync.service"])
-        .status();
+        .output();
 
     let journal_path = state_dir.join(backend.journal_filename());
     if journal_path.exists() {
@@ -925,7 +925,7 @@ pub fn run_uninstall() -> Result<()> {
     let _ = fs::remove_file(systemd_dir.join("amnezia-route-sync.service"));
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
-        .status();
+        .output();
 
     if state_dir.exists() {
         fs::remove_dir_all(&state_dir)?;
