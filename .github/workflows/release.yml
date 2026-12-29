@@ -29,7 +29,7 @@ permissions:
 
 concurrency:
   group: ru-direct-release
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
