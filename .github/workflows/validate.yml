@@ -50,12 +50,12 @@ jobs:
           EOF
           ./target/release/amnezia-route-sync render-bootstrap \
             --output-dir "${RUNNER_TEMP}/boot" \
-            --sha256-file "${RUNNER_TEMP}/SHA256SUMS"
-          bash -n \
-            "${RUNNER_TEMP}/boot/install-macos.command" \
-            "${RUNNER_TEMP}/boot/uninstall-macos.sh" \
-            "${RUNNER_TEMP}/boot/install-linux.sh" \
-            "${RUNNER_TEMP}/boot/uninstall-linux.sh"
+            --sha256-file "${RUNNER_TEMP}/SHA256SUMS" \
+            --tag "ru-direct-test-tag"
+          bash -n "${RUNNER_TEMP}/boot/install-macos.command"
+          bash -n "${RUNNER_TEMP}/boot/uninstall-macos.sh"
+          sh -n "${RUNNER_TEMP}/boot/install-linux.sh"
+          sh -n "${RUNNER_TEMP}/boot/uninstall-linux.sh"
 
   windows:
     runs-on: windows-latest

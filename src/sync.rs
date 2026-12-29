@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use crate::catalog::is_strict_ascii_hostname;
 use crate::error::{AppError, Result};
 use crate::ipv4::{
     Ipv4Cidr, MAX_ADDRESSES, MIN_PREFIXLEN, PRIVATE_SUBNET_RANGES, carve_protected_ips,
-    collapse_cidrs, is_global_ipv4, parse_canonical_ipv4,
+    collapse_cidrs, collapse_cidrs_bounded, is_global_ipv4, parse_canonical_ipv4,
 };
 use crate::qt::assert_qt_codec;
 use crate::util::{atomic_write_private, http_get, json_bytes, strip_utf8_bom};
@@ -377,7 +377,7 @@ pub fn parse_import_list(
     }
 
     let carved = carve_protected_ips(networks, protected_ips);
-    let collapsed = collapse_cidrs(carved);
+    let collapsed = collapse_cidrs_bounded(carved, MIN_PREFIXLEN);
     if !(MIN_ROUTES..=MAX_ROUTES).contains(&collapsed.len()) {
         return Err(AppError::Update(format!(
             "подозрительное число маршрутов: {} (допустимо {MIN_ROUTES}..{MAX_ROUTES})",
@@ -450,8 +450,13 @@ pub fn resolve_client_domains(
                                 let cached_domains: BTreeSet<&String> =
                                     cached.domains.iter().collect();
                                 if domains.iter().all(|d| cached_domains.contains(d)) {
+                                    let wanted: BTreeSet<&str> =
+                                        domains.iter().map(String::as_str).collect();
                                     let mut fresh = BTreeMap::new();
                                     for (k, v) in &cached.addresses {
+                                        if !wanted.contains(k.as_str()) {
+                                            continue;
+                                        }
                                         let clean = filter_public_ipv4_strings(v);
                                         if !clean.is_empty() {
                                             fresh.insert(k.clone(), clean);
@@ -472,48 +477,91 @@ pub fn resolve_client_domains(
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let resolved_map: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
-    let next_idx = AtomicUsize::new(0);
-    let workers = concurrency.max(1).min(domains.len().max(1));
+    struct DnsPoolState {
+        inner: Mutex<(BTreeMap<String, Vec<String>>, usize)>,
+        done_cv: Condvar,
+        next_idx: AtomicUsize,
+        domains: Arc<[String]>,
+        deadline: Instant,
+    }
 
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            let domains_ref = domains;
-            let next_ref = &next_idx;
-            let map_ref = &resolved_map;
-            scope.spawn(move || {
-                loop {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(domain) = domains_ref.get(idx) else {
-                        break;
-                    };
-                    if let Ok(addrs) = (domain.as_str(), 443u16).to_socket_addrs() {
-                        let mut ips = BTreeSet::new();
-                        for sock in addrs {
-                            if let IpAddr::V4(v4) = sock.ip() {
-                                if is_global_ipv4(v4) {
-                                    ips.insert(v4);
-                                }
+    struct WorkerFinishGuard<'a>(&'a DnsPoolState);
+    impl Drop for WorkerFinishGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.0.inner.lock() {
+                guard.1 = guard.1.saturating_sub(1);
+                if guard.1 == 0 {
+                    self.0.done_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let workers = concurrency.max(1).min(domains.len().max(1));
+    let pool = Arc::new(DnsPoolState {
+        inner: Mutex::new((BTreeMap::new(), workers)),
+        done_cv: Condvar::new(),
+        next_idx: AtomicUsize::new(0),
+        domains: Arc::from(domains),
+        deadline,
+    });
+
+    for _ in 0..workers {
+        let pool_ref = Arc::clone(&pool);
+        thread::spawn(move || {
+            let _finish = WorkerFinishGuard(&pool_ref);
+            loop {
+                if Instant::now() >= pool_ref.deadline {
+                    break;
+                }
+                let idx = pool_ref.next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(domain) = pool_ref.domains.get(idx) else {
+                    break;
+                };
+                if let Ok(addrs) = (domain.as_str(), 443u16).to_socket_addrs() {
+                    let mut ips = BTreeSet::new();
+                    for sock in addrs {
+                        if let IpAddr::V4(v4) = sock.ip() {
+                            if is_global_ipv4(v4) {
+                                ips.insert(v4);
                             }
                         }
-                        if !ips.is_empty() {
-                            let list: Vec<String> =
-                                ips.into_iter().map(|i| i.to_string()).collect();
-                            if let Ok(mut guard) = map_ref.lock() {
-                                guard.insert(domain.clone(), list);
-                            }
+                    }
+                    if !ips.is_empty() && Instant::now() < pool_ref.deadline {
+                        let list: Vec<String> = ips.into_iter().map(|i| i.to_string()).collect();
+                        if let Ok(mut guard) = pool_ref.inner.lock() {
+                            guard.0.insert(domain.clone(), list);
                         }
                     }
                 }
-            });
-        }
-    });
+            }
+        });
+    }
 
-    let addresses = resolved_map.into_inner().unwrap_or_default();
+    let addresses = if let Ok(mut guard) = pool.inner.lock() {
+        while guard.1 > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match pool.done_cv.wait_timeout(guard, deadline - now) {
+                Ok((g, res)) => {
+                    guard = g;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                Err(poisoned) => {
+                    guard = poisoned.into_inner().0;
+                    break;
+                }
+            }
+        }
+        guard.0.clone()
+    } else {
+        BTreeMap::new()
+    };
     let failed = domains.len().saturating_sub(addresses.len());
     if failed > 0 {
         eprintln!(
@@ -611,7 +659,7 @@ pub fn compute_compacted_route_plan(
 
     let input_route_count = networks.len();
     let carved = carve_protected_ips(networks, protected_ips);
-    let collapsed = collapse_cidrs(carved);
+    let collapsed = collapse_cidrs_bounded(carved, MIN_PREFIXLEN);
     if collapsed.len() > MAX_EFFECTIVE_ROUTES_CLIENT {
         return Err(AppError::Update(format!(
             "После DNS осталось {} маршрутов (лимит {MAX_EFFECTIVE_ROUTES_CLIENT}). Используйте --lite; настройки не изменены.",
@@ -730,8 +778,12 @@ pub fn save_prepared_plan(
     list: &ParsedImportList,
     dns: &DnsResolution,
 ) -> Result<()> {
+    let mut addrs = BTreeMap::new();
     let mut prev = BTreeMap::new();
     for d in &list.domains {
+        if let Some(ips) = dns.addresses.get(d) {
+            addrs.insert(d.clone(), ips.clone());
+        }
         if let Some(ips) = dns.previous_addresses.get(d) {
             prev.insert(d.clone(), ips.clone());
         }
@@ -747,7 +799,7 @@ pub fn save_prepared_plan(
         text: list.raw_text.clone(),
         dns: PreparedDnsDoc {
             updated_at: dns.updated_at.clone(),
-            addresses: dns.addresses.clone(),
+            addresses: addrs,
             previous_addresses: prev,
             cached: dns.cached,
         },
@@ -1013,6 +1065,8 @@ pub fn recover_pending_transaction(
     if let Some(ref desired_st) = journal.desired_state {
         if &current_state == desired_st {
             atomic_write_private(&managed_path, &json_bytes(&desired_managed)?)?;
+            let _ = fs::remove_file(state_dir.join("deferred-update.json"));
+            let _ = fs::remove_file(state_dir.join("deferred-import.json"));
             backend.restore_amnezia(&saved_session)?;
             let _ = fs::remove_file(&journal_path);
             println!("Восстановлен commit незавершённой routing-транзакции");
@@ -1143,6 +1197,10 @@ pub fn execute_routing_transaction(
 
     if current == desired_state {
         atomic_write_private(&managed_path, &json_bytes(&owned_entries)?)?;
+        if !options.apply_deferred {
+            let _ = fs::remove_file(state_dir.join("deferred-update.json"));
+            let _ = fs::remove_file(state_dir.join("deferred-import.json"));
+        }
         return Ok((false, manual_count));
     }
 
@@ -1249,6 +1307,10 @@ pub fn execute_routing_transaction(
                 options.allow_vpn_reconnect,
             )?;
             atomic_write_private(&managed_path, &json_bytes(&fresh_owned)?)?;
+            if !options.apply_deferred {
+                let _ = fs::remove_file(state_dir.join("deferred-update.json"));
+                let _ = fs::remove_file(state_dir.join("deferred-import.json"));
+            }
             route_resolved = true;
             Ok(())
         })();
@@ -1326,6 +1388,8 @@ struct DeferredUpdateDoc {
     source: String,
     #[serde(default)]
     reason: String,
+    #[serde(default)]
+    replace_all: bool,
     #[serde(default)]
     entry_count: usize,
     entries: Vec<String>,
@@ -1472,7 +1536,10 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 )));
             }
         }
-        let carved_public = collapse_cidrs(carve_protected_ips(public_cidrs, &protected_ips));
+        let carved_public = collapse_cidrs_bounded(
+            carve_protected_ips(public_cidrs, &protected_ips),
+            MIN_PREFIXLEN,
+        );
         for c in &carved_public {
             for &prot in &protected_ips {
                 if c.contains_addr(prot) {
@@ -1517,12 +1584,14 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         validated_entries.extend(carved_public.iter().map(ToString::to_string));
         validated_entries.extend(local_subs.iter().cloned());
 
+        let mut effective_opts = options.clone();
+        effective_opts.replace_all = options.replace_all || deferred.replace_all;
         let (changed, manual_count) = execute_routing_transaction(
             backend,
             &state_dir,
             &validated_entries,
             &BTreeMap::new(),
-            options,
+            &effective_opts,
         )?;
 
         let mut status = IndexMap::new();
@@ -1679,10 +1748,10 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         atomic_write_private(&dns_cache_path, &json_bytes(&cache_doc)?)?;
     }
 
-    let prev_deferred_entries: Option<Vec<String>> = fs::read_to_string(&deferred_path)
+    let prev_deferred_state: Option<(Vec<String>, bool)> = fs::read_to_string(&deferred_path)
         .ok()
         .and_then(|s| serde_json::from_str::<DeferredUpdateDoc>(strip_utf8_bom(&s)).ok())
-        .map(|d| d.entries);
+        .map(|d| (d.entries, d.replace_all));
 
     let tx_res =
         execute_routing_transaction(backend, &state_dir, &entries, &BTreeMap::new(), options);
@@ -1702,6 +1771,7 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 deferred: true,
                 source: source.clone(),
                 reason: reason.clone(),
+                replace_all: options.replace_all,
                 entry_count: entries.len(),
                 entries: entries.clone(),
                 deferred_at: now_iso.clone(),
@@ -1713,7 +1783,10 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 "Проверенный список отложен: {}. VPN и последний успешный status.json сохранены.",
                 deferred_path.display()
             );
-            if prev_deferred_entries.as_ref() != Some(&entries) {
+            if prev_deferred_state
+                .as_ref()
+                .is_none_or(|(prev_e, prev_r)| prev_e != &entries || *prev_r != options.replace_all)
+            {
                 backend.notify_deferred(&deferred_import_path);
             }
             return Ok(());
@@ -1826,6 +1899,19 @@ pub fn run_self_test(source: Option<&str>) -> Result<()> {
     if chain.len() != 1 || chain[0].to_string() != "5.255.0.0/16" {
         return Err(AppError::Update(
             "CIDR merge-chain self-test failed".to_string(),
+        ));
+    }
+
+    let bounded_12 = collapse_cidrs_bounded(
+        [
+            Ipv4Cidr::parse_strict("5.0.0.0/12")?,
+            Ipv4Cidr::parse_strict("5.16.0.0/12")?,
+        ],
+        MIN_PREFIXLEN,
+    );
+    if bounded_12.len() != 2 {
+        return Err(AppError::Update(
+            "Bounded CIDR collapse self-test failed".to_string(),
         ));
     }
 

@@ -56,9 +56,10 @@ use crate::error::{AppError, Result};
 use crate::platform::common::{WatchWake, run_interface_watch, wait_for_interface_changes};
 use crate::platform::windows::{
     delete_scheduled_task, ensure_elevated, from_wide, register_scheduled_task_xml,
+    remove_install_dir_respecting_running_exe, replace_windows_executable, scheduled_task_exists,
     stop_scheduled_task, to_wide,
 };
-use crate::util::{atomic_write, atomic_write_executable, strip_utf8_bom};
+use crate::util::{atomic_write, strip_utf8_bom};
 
 // Те же самые GUID провайдера и подслоя, что и в прежнем C++ Guard (для бесшовного управления).
 const GUARD_PROVIDER: GUID = GUID {
@@ -1509,10 +1510,8 @@ pub fn run_guard_install(adapter_alias: &str, plan_only: bool) -> Result<()> {
         let _ = fs::copy(&config_path, install_dir.join("programs.txt.previous"));
     }
     let current_exe = std::env::current_exe()?;
-    if current_exe != target_exe {
-        let bytes = fs::read(&current_exe)?;
-        atomic_write_executable(&target_exe, &bytes)?;
-    }
+    replace_windows_executable(&current_exe, &target_exe)?;
+    let _ = fs::remove_file(target_exe.with_extension("old.exe"));
     // Удаляем старые файлы v2, если остались
     let _ = fs::remove_file(install_dir.join("app-vpn-guard.exe"));
     let _ = fs::remove_file(install_dir.join("install-app-vpn-guard.ps1"));
@@ -1575,6 +1574,15 @@ pub fn run_guard_uninstall() -> Result<()> {
     let _ = stop_scheduled_task(GUARD_TASK_NAME);
     run_guard_remove()?;
     let _ = delete_scheduled_task(GUARD_TASK_NAME);
+    if scheduled_task_exists(GUARD_TASK_NAME) {
+        return Err(AppError::Guard(format!(
+            "Не удалось удалить Scheduled Task {GUARD_TASK_NAME}."
+        )));
+    }
+    let prog_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
+    let install_dir = Path::new(&prog_files).join("AmneziaAppVpnGuard");
+    remove_install_dir_respecting_running_exe(&install_dir, None)?;
     println!("Защита приложений снята. Другие фильтры Windows и Amnezia сохранены.");
     Ok(())
 }

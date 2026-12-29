@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_uchar, c_void};
 use std::fs::{self, OpenOptions};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
@@ -217,7 +217,20 @@ unsafe fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
     Some(cstr.to_string_lossy().into_owned())
 }
 
-fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RawMacSnapshot {
+    #[serde(default = "default_raw_mac_version")]
+    version: u32,
+    sites_present: bool,
+    single_string_keys: BTreeSet<String>,
+    state: RoutingState,
+}
+
+fn default_raw_mac_version() -> u32 {
+    2
+}
+
+fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
     let app = cf_string(domain)?;
     let _ = unsafe {
         CFPreferencesSynchronize(app.0, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
@@ -228,8 +241,10 @@ fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
     let k_enabled = cf_string(PREFS_ENABLED_KEY)?;
 
     let mut sites = BTreeMap::new();
+    let mut single_string_keys = BTreeSet::new();
     let raw_sites = CfOwned(unsafe { CFPreferencesCopyAppValue(k_sites.0, app.0) });
-    if !raw_sites.0.is_null() {
+    let sites_present = !raw_sites.0.is_null();
+    if sites_present {
         if unsafe { CFGetTypeID(raw_sites.0) != CFDictionaryGetTypeID() } {
             return Err(AppError::Update(format!(
                 "{PREFS_ROUTE_KEY} имеет неожиданный тип CoreFoundation"
@@ -262,7 +277,10 @@ fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
                         }
                     }
                 } else if tid == unsafe { CFStringGetTypeID() } {
-                    list.extend(unsafe { cf_string_to_rust(v_ref) });
+                    if let Some(s) = unsafe { cf_string_to_rust(v_ref) } {
+                        list.push(s);
+                        single_string_keys.insert(key_str.clone());
+                    }
                 }
             }
             sites.insert(key_str, list);
@@ -315,18 +333,27 @@ fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
         }
     };
 
-    Ok(RoutingState {
-        sites,
-        mode,
-        enabled,
+    Ok(RawMacSnapshot {
+        version: 2,
+        sites_present,
+        single_string_keys,
+        state: RoutingState {
+            sites,
+            mode,
+            enabled,
+        },
     })
 }
 
-fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
-    if state.sites.len() > MAX_REGISTRY_ENTRIES {
+fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
+    Ok(cf_read_raw_snapshot(domain)?.state)
+}
+
+fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> {
+    if snap.state.sites.len() > MAX_REGISTRY_ENTRIES {
         return Err(AppError::Update(format!(
             "refusing suspicious ExceptSites count: {}",
-            state.sites.len()
+            snap.state.sites.len()
         )));
     }
     let app = cf_string(domain)?;
@@ -334,60 +361,68 @@ fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
     let k_mode = cf_string(PREFS_MODE_KEY)?;
     let k_enabled = cf_string(PREFS_ENABLED_KEY)?;
 
-    let mut owned_keys = Vec::with_capacity(state.sites.len());
-    let mut owned_arrays = Vec::with_capacity(state.sites.len());
-    let mut raw_key_ptrs = Vec::with_capacity(state.sites.len());
-    let mut raw_val_ptrs = Vec::with_capacity(state.sites.len());
+    if snap.sites_present {
+        let mut owned_keys = Vec::with_capacity(snap.state.sites.len());
+        let mut owned_vals = Vec::with_capacity(snap.state.sites.len());
+        let mut raw_key_ptrs = Vec::with_capacity(snap.state.sites.len());
+        let mut raw_val_ptrs = Vec::with_capacity(snap.state.sites.len());
 
-    for (k, values) in &state.sites {
-        let cf_k = cf_string(k)?;
-        let mut item_owners = Vec::with_capacity(values.len());
-        let mut item_ptrs = Vec::with_capacity(values.len());
-        for v in values {
-            let cf_v = cf_string(v)?;
-            item_ptrs.push(cf_v.0);
-            item_owners.push(cf_v);
+        for (k, values) in &snap.state.sites {
+            let cf_k = cf_string(k)?;
+            let cf_val = if snap.single_string_keys.contains(k) && values.len() == 1 {
+                cf_string(&values[0])?
+            } else {
+                let mut item_owners = Vec::with_capacity(values.len());
+                let mut item_ptrs = Vec::with_capacity(values.len());
+                for v in values {
+                    let cf_v = cf_string(v)?;
+                    item_ptrs.push(cf_v.0);
+                    item_owners.push(cf_v);
+                }
+                let arr_ptr = unsafe {
+                    CFArrayCreate(
+                        ptr::null(),
+                        item_ptrs.as_ptr(),
+                        item_ptrs.len() as CFIndex,
+                        (&raw const kCFTypeArrayCallBacks).cast::<c_void>(),
+                    )
+                };
+                if arr_ptr.is_null() {
+                    return Err(AppError::Update("CFArrayCreate failed".to_string()));
+                }
+                drop(item_owners);
+                CfOwned(arr_ptr)
+            };
+
+            raw_key_ptrs.push(cf_k.0);
+            raw_val_ptrs.push(cf_val.0);
+            owned_keys.push(cf_k);
+            owned_vals.push(cf_val);
         }
-        let arr_ptr = unsafe {
-            CFArrayCreate(
+
+        let dict_ptr = unsafe {
+            CFDictionaryCreate(
                 ptr::null(),
-                item_ptrs.as_ptr(),
-                item_ptrs.len() as CFIndex,
-                (&raw const kCFTypeArrayCallBacks).cast::<c_void>(),
+                raw_key_ptrs.as_ptr(),
+                raw_val_ptrs.as_ptr(),
+                raw_key_ptrs.len() as CFIndex,
+                (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+                (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
             )
         };
-        if arr_ptr.is_null() {
-            return Err(AppError::Update("CFArrayCreate failed".to_string()));
+        if dict_ptr.is_null() {
+            return Err(AppError::Update("CFDictionaryCreate failed".to_string()));
         }
-        let cf_arr = CfOwned(arr_ptr);
-        drop(item_owners);
+        let cf_dict = CfOwned(dict_ptr);
+        drop(owned_keys);
+        drop(owned_vals);
 
-        raw_key_ptrs.push(cf_k.0);
-        raw_val_ptrs.push(cf_arr.0);
-        owned_keys.push(cf_k);
-        owned_arrays.push(cf_arr);
+        unsafe { CFPreferencesSetAppValue(k_sites.0, cf_dict.0, app.0) };
+    } else {
+        unsafe { CFPreferencesSetAppValue(k_sites.0, ptr::null(), app.0) };
     }
 
-    let dict_ptr = unsafe {
-        CFDictionaryCreate(
-            ptr::null(),
-            raw_key_ptrs.as_ptr(),
-            raw_val_ptrs.as_ptr(),
-            raw_key_ptrs.len() as CFIndex,
-            (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
-            (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
-        )
-    };
-    if dict_ptr.is_null() {
-        return Err(AppError::Update("CFDictionaryCreate failed".to_string()));
-    }
-    let cf_dict = CfOwned(dict_ptr);
-    drop(owned_keys);
-    drop(owned_arrays);
-
-    unsafe { CFPreferencesSetAppValue(k_sites.0, cf_dict.0, app.0) };
-
-    match state.mode {
+    match snap.state.mode {
         Some(m) => {
             let num_val: i32 = m;
             let cf_num = CfOwned(unsafe {
@@ -405,7 +440,7 @@ fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
         None => unsafe { CFPreferencesSetAppValue(k_mode.0, ptr::null(), app.0) },
     }
 
-    match state.enabled {
+    match snap.state.enabled {
         Some(true) => unsafe { CFPreferencesSetAppValue(k_enabled.0, kCFBooleanTrue, app.0) },
         Some(false) => unsafe { CFPreferencesSetAppValue(k_enabled.0, kCFBooleanFalse, app.0) },
         None => unsafe { CFPreferencesSetAppValue(k_enabled.0, ptr::null(), app.0) },
@@ -420,6 +455,18 @@ fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
+    cf_write_raw_snapshot(
+        domain,
+        &RawMacSnapshot {
+            version: 2,
+            sites_present: true,
+            single_string_keys: BTreeSet::new(),
+            state: state.clone(),
+        },
+    )
 }
 
 fn export_preferences_plist() -> Result<plist::Dictionary> {
@@ -681,7 +728,8 @@ struct TrackedMacClient {
 pub struct MacosBackend;
 
 struct FlockGuard {
-    _file: fs::File,
+    _state_file: fs::File,
+    _global_file: Option<fs::File>,
 }
 
 impl PlatformBackend for MacosBackend {
@@ -732,7 +780,30 @@ impl PlatformBackend for MacosBackend {
         if rc != 0 {
             return Ok(None);
         }
-        Ok(Some(Box::new(FlockGuard { _file: file })))
+
+        let mut global_file = None;
+        let default_dir = self.default_state_dir();
+        if default_dir != state_dir && fs::create_dir_all(&default_dir).is_ok() {
+            let _ = fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o700));
+            if let Ok(gf) = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(default_dir.join("update.lock"))
+            {
+                let rc_g = unsafe { libc::flock(gf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc_g != 0 {
+                    return Ok(None);
+                }
+                global_file = Some(gf);
+            }
+        }
+
+        Ok(Some(Box::new(FlockGuard {
+            _state_file: file,
+            _global_file: global_file,
+        })))
     }
 
     fn verify_app_installed(&self) -> Result<String> {
@@ -833,8 +904,8 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn snapshot_raw_settings(&self) -> Result<serde_json::Value> {
-        let state = cf_read_routing_state(APP_DOMAIN)?;
-        Ok(serde_json::to_value(&state)?)
+        let raw_snap = cf_read_raw_snapshot(APP_DOMAIN)?;
+        Ok(serde_json::to_value(&raw_snap)?)
     }
 
     fn protected_servers_hash(&self) -> Result<String> {
@@ -868,13 +939,24 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn restore_raw_settings(&self, snapshot: &serde_json::Value, pre_hash: &str) -> Result<()> {
-        let prev_state: RoutingState = serde_json::from_value(snapshot.clone())?;
-        cf_write_routing_state(APP_DOMAIN, &prev_state)?;
-        let verified = cf_read_routing_state(APP_DOMAIN)?;
-        if verified != prev_state {
-            return Err(AppError::Update(
-                "routing rollback не восстановил исходное состояние".to_string(),
-            ));
+        if let Ok(raw_snap) = serde_json::from_value::<RawMacSnapshot>(snapshot.clone()) {
+            cf_write_raw_snapshot(APP_DOMAIN, &raw_snap)?;
+            let verified = cf_read_raw_snapshot(APP_DOMAIN)?;
+            if verified != raw_snap {
+                return Err(AppError::Update(
+                    "routing rollback не восстановил исходное представление Preferences"
+                        .to_string(),
+                ));
+            }
+        } else {
+            let prev_state: RoutingState = serde_json::from_value(snapshot.clone())?;
+            cf_write_routing_state(APP_DOMAIN, &prev_state)?;
+            let verified = cf_read_routing_state(APP_DOMAIN)?;
+            if verified != prev_state {
+                return Err(AppError::Update(
+                    "routing rollback не восстановил исходное состояние".to_string(),
+                ));
+            }
         }
         if self.protected_servers_hash()? != pre_hash {
             return Err(AppError::Update(
@@ -1249,6 +1331,11 @@ impl PlatformBackend for MacosBackend {
             }
             thread::sleep(Duration::from_millis(250));
         }
+        if pgrep_exact("AmneziaVPN")?.is_empty() {
+            return Err(AppError::Update(
+                "настройки записаны, но процесс AmneziaVPN не появился за 20 секунд".to_string(),
+            ));
+        }
         if session.connected {
             let tun_deadline = Instant::now() + Duration::from_secs(40);
             while Instant::now() < tun_deadline {
@@ -1360,9 +1447,19 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     let gui_domain = format!("gui/{uid}");
     let service_target = format!("{gui_domain}/io.github.amnezia-route-sync");
 
+    if let Some(ref custom_state) = normalized_opts.state_dir.clone() {
+        fs::create_dir_all(custom_state)?;
+        normalized_opts.state_dir = Some(custom_state.canonicalize()?);
+    }
+    let effective_state_dir = normalized_opts
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| install_dir.clone());
+
     let mut dry_opts = normalized_opts.clone();
     dry_opts.dry_run = true;
     dry_opts.allow_vpn_reconnect = false;
+    dry_opts.keep_clients_open = false;
     run_sync(&backend, &dry_opts)?;
 
     let _ = Command::new("launchctl")
@@ -1370,9 +1467,13 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
         .output();
 
     // Восстанавливаем старую транзакцию до замены файлов, если была
-    if install_dir.join(backend.journal_filename()).exists() {
+    if effective_state_dir
+        .join(backend.journal_filename())
+        .exists()
+    {
         let rec = SyncOptions {
             recover_only: true,
+            state_dir: normalized_opts.state_dir.clone(),
             ..Default::default()
         };
         run_sync(&backend, &rec)?;
@@ -1406,11 +1507,15 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
         sync_args.push("--source".to_string());
         sync_args.push(src.clone());
     }
+    if let Some(ref st_dir) = normalized_opts.state_dir {
+        sync_args.push("--state-dir".to_string());
+        sync_args.push(st_dir.to_string_lossy().into_owned());
+    }
 
     let plist_bytes = build_macos_launch_agent_plist(
         &target_bin.to_string_lossy(),
         &sync_args,
-        &install_dir
+        &effective_state_dir
             .join(backend.journal_filename())
             .to_string_lossy(),
         &install_dir.join("launchd.log").to_string_lossy(),

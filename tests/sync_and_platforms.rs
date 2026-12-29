@@ -76,6 +76,8 @@ fn qt_codec_windows_registry_and_linux_ini_roundtrips() {
     assert!(decode_linux_ini_variant(r#"@Variant(\400)"#).is_err());
     assert!(decode_linux_ini_variant(r#"@Variant(abc,def)"#).is_err());
     assert!(decode_linux_ini_variant(r#""@Variant(unterminated)"#).is_err());
+    // Multi-byte UTF-8 char immediately after `\` must never panic on char boundary (#8)
+    assert!(decode_linux_ini_variant(r"@Variant(\я)").is_err());
 
     // Exact upstream Qt 6.8 `QSettingsPrivate::iniUnescapedStringList` (StOctEscape + StHexEscape) parity check!
     // Verifies that real Qt 6 on Linux decodes every digit '0'..'7', '8'..'9', 'a'..'f', 'A'..'F' after UTF-16BE NUL
@@ -241,6 +243,26 @@ serversList=\"@ByteArray(SECRET_ENCRYPTED_SERVERS_PAYLOAD)\"
     assert!(patched.contains("SECRET_ENCRYPTED_SERVERS_PAYLOAD"));
     assert_eq!(hash_linux_conf_servers_section(&patched), pre_hash);
     assert_eq!(parse_linux_conf_routing_state(&patched).unwrap(), desired);
+
+    // UTF-8 BOM before `[Conf]` and `[General]` legacy `Conf\routeMode` upgrade (#9, #10)
+    let bom_and_general_ini = "\u{FEFF}[General]\nlocale=ru_RU\nConf\\routeMode=0\nConf/sitesSplitTunnelingEnabled=false\n\n[Servers]\nserversList=KEEP_ME\n";
+    let bom_srv_hash = hash_linux_conf_servers_section(bom_and_general_ini);
+    assert_ne!(
+        bom_srv_hash,
+        hash_linux_conf_servers_section("[General]\nlocale=ru_RU\n")
+    );
+    let upgraded_ini = apply_linux_conf_routing_state(bom_and_general_ini, &desired).unwrap();
+    assert!(!upgraded_ini.contains("Conf\\routeMode"));
+    assert!(!upgraded_ini.contains("Conf/sitesSplitTunnelingEnabled"));
+    assert_eq!(
+        hash_linux_conf_servers_section(&upgraded_ini),
+        bom_srv_hash,
+        "UTF-8 BOM + [General] upgrade must preserve [Servers] hash"
+    );
+    assert_eq!(
+        parse_linux_conf_routing_state(&upgraded_ini).unwrap(),
+        desired
+    );
 }
 
 // --- Mock PlatformBackend for Mac/Linux/Windows transaction invariants -------
@@ -1070,7 +1092,13 @@ fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
     )
     .unwrap();
     let out_boot = tmp.path().join("boot");
-    run_render_bootstrap(&out_boot, &sums_path, DEFAULT_REPO).unwrap();
+    run_render_bootstrap(
+        &out_boot,
+        &sums_path,
+        DEFAULT_REPO,
+        Some("ru-direct-2026-12-29-1-1"),
+    )
+    .unwrap();
     for fname in [
         "install-windows.bat",
         "uninstall-windows.bat",
@@ -1085,7 +1113,11 @@ fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
     let win_bat = fs::read_to_string(out_boot.join("install-windows.bat")).unwrap();
     assert!(win_bat.contains(&dummy_sha_a));
     assert!(win_bat.contains("$env:SELF_BAT"));
+    assert!(win_bat.contains("set \"WORK=\""));
+    assert!(win_bat.contains("/releases/download/ru-direct-2026-12-29-1-1/"));
     assert!(!win_bat.contains("'%~f0'"));
+    let win_uninst = fs::read_to_string(out_boot.join("uninstall-windows.bat")).unwrap();
+    assert!(win_uninst.contains("set \"WORK=\""));
     assert!(
         fs::read_to_string(out_boot.join("install-macos.command"))
             .unwrap()
@@ -1094,6 +1126,16 @@ fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
     let lin_sh = fs::read_to_string(out_boot.join("install-linux.sh")).unwrap();
     assert!(lin_sh.contains(&dummy_sha_c));
     assert!(lin_sh.contains("wget -q --https-only"));
+    assert!(lin_sh.contains("/releases/download/ru-direct-2026-12-29-1-1/"));
+
+    // Without `--tag`, bootstrap defaults to `/releases/latest/download/`
+    let out_boot_latest = tmp.path().join("boot-latest");
+    run_render_bootstrap(&out_boot_latest, &sums_path, DEFAULT_REPO, None).unwrap();
+    assert!(
+        fs::read_to_string(out_boot_latest.join("install-linux.sh"))
+            .unwrap()
+            .contains("/releases/latest/download/")
+    );
 
     // Systemd ExecStart specifier (`%40` -> `%%40`) and `$` (`$$`) escaping
     let unit_escaped = render_linux_systemd_service(
@@ -1461,5 +1503,169 @@ fn apply_deferred_rejects_broad_or_nonpublic_cidrs_and_carves_protected_ips() {
             .borrow()
             .sites
             .contains_key("svc-1599.example.ru")
+    );
+}
+
+#[test]
+fn round4_cli_conflict_bounded_collapse_deferred_replace_all_and_prepared_plan_filtering() {
+    use amnezia_route_sync::cli::Cli;
+    use amnezia_route_sync::ipv4::collapse_cidrs_bounded;
+    use clap::Parser;
+
+    // 1. Top-level flags before subcommands must fail rather than silently drop (#1)
+    assert!(Cli::try_parse_from(["amnezia-route-sync", "--dry-run", "sync"]).is_err());
+    assert!(Cli::try_parse_from(["amnezia-route-sync", "--lite", "install"]).is_err());
+    assert!(Cli::try_parse_from(["amnezia-route-sync", "sync", "--dry-run"]).is_ok());
+    assert!(Cli::try_parse_from(["amnezia-route-sync", "--dry-run"]).is_ok());
+
+    // 2. Adjacent /12 networks must NOT merge into /11, so defer -> apply-deferred succeeds (#12)
+    let bounded = collapse_cidrs_bounded(
+        [
+            Ipv4Cidr::parse_strict("5.0.0.0/12").unwrap(),
+            Ipv4Cidr::parse_strict("5.16.0.0/12").unwrap(),
+        ],
+        12,
+    );
+    assert_eq!(
+        bounded
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<String>>(),
+        vec!["5.0.0.0/12", "5.16.0.0/12"]
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let list_12 = tmp.path().join("list_12.json");
+    write_valid_import_json(&list_12, &[], &["5.0.0.0/12", "5.16.0.0/12"]);
+
+    let backend = MockBackend::new_ip_only();
+    // Active VPN -> defers WITH `replace_all: true` (#13)
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_12.to_string_lossy().into_owned()),
+            replace_all: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(state_dir.join("deferred-update.json").is_file());
+    assert!(
+        backend.state.borrow().sites.contains_key("manual.example"),
+        "deferred update must not touch manual.example while VPN is running"
+    );
+
+    // Stop VPN -> apply_deferred honours persisted replace_all=true AND accepts the two /12s
+    *backend.session.borrow_mut() = SessionState {
+        gui_running: false,
+        connected: false,
+        auto_connect: true,
+        server_index: 0,
+    };
+    run_sync(
+        &backend,
+        &SyncOptions {
+            apply_deferred: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!state_dir.join("deferred-update.json").exists());
+    assert!(
+        !backend.state.borrow().sites.contains_key("manual.example"),
+        "persisted replace_all=true in deferred-update.json must remove manual entries on apply-deferred"
+    );
+    assert!(backend.state.borrow().sites.contains_key("5.0.0.0/12"));
+    assert!(backend.state.borrow().sites.contains_key("5.16.0.0/12"));
+
+    // 3. Stale deferred-update.json is purged immediately when a newer direct sync commits or matches (#5)
+    *backend.session.borrow_mut() = SessionState {
+        gui_running: true,
+        connected: true,
+        auto_connect: true,
+        server_index: 0,
+    };
+    let list_old = tmp.path().join("list_old.json");
+    write_valid_import_json(&list_old, &[], &["8.8.4.0/24"]);
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_old.to_string_lossy().into_owned()),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(state_dir.join("deferred-update.json").is_file());
+
+    // Now list_12 is synced again while it ALREADY matches backend.state (`current == desired_state`):
+    // stale deferred-update.json from list_old MUST be deleted so next reboot doesn't revert to list_old!
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_12.to_string_lossy().into_owned()),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !state_dir.join("deferred-update.json").exists(),
+        "stale deferred-update.json must be deleted when live state matches current sync"
+    );
+
+    // 4. Warm DNS cache with extra Full-tier domains -> Lite save_prepared_plan / load_prepared_plan succeeds (#11)
+    let cache_path = state_dir.join("dns-cache.json");
+    let cache_doc = DnsCacheDoc {
+        version: 1,
+        updated_at: Utc::now().to_rfc3339(),
+        domains: vec![
+            "core.example.ru".to_string(),
+            "extra-full.example.ru".to_string(),
+        ],
+        addresses: BTreeMap::from([
+            (
+                "core.example.ru".to_string(),
+                vec!["77.88.55.80".to_string()],
+            ),
+            (
+                "extra-full.example.ru".to_string(),
+                vec!["77.88.55.88".to_string()],
+            ),
+        ]),
+        last_known_addresses: BTreeMap::new(),
+    };
+    fs::write(&cache_path, json_bytes(&cache_doc).unwrap()).unwrap();
+
+    let lite_list_path = tmp.path().join("lite.json");
+    write_valid_import_json(&lite_list_path, &["core.example.ru"], &[]);
+    let lite_raw = fs::read_to_string(&lite_list_path).unwrap();
+    let lite_parsed = parse_import_list(&lite_raw, "lite.json", &BTreeSet::new()).unwrap();
+    let lite_dns = resolve_client_domains(&lite_parsed.domains, &cache_path, 24, 5, 2);
+    assert!(lite_dns.cached);
+    assert!(!lite_dns.addresses.contains_key("extra-full.example.ru"));
+
+    let prep_path = tmp.path().join("prepared.json");
+    let lite_opts = SyncOptions {
+        lite: true,
+        dns_cache_hours: 24,
+        ..Default::default()
+    };
+    save_prepared_plan(&prep_path, "lite.json", &lite_opts, &lite_parsed, &lite_dns).unwrap();
+    let (loaded_list, loaded_dns) = load_prepared_plan(
+        &prep_path,
+        "lite.json",
+        &lite_opts,
+        &BTreeSet::new(),
+        &cache_path,
+    )
+    .unwrap();
+    assert_eq!(loaded_list.domains, vec!["core.example.ru".to_string()]);
+    assert_eq!(
+        loaded_dns.addresses.get("core.example.ru").unwrap(),
+        &vec!["77.88.55.80".to_string()]
     );
 }

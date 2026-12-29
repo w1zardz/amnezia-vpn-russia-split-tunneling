@@ -205,6 +205,9 @@ pub fn parse_dns_response(
         return Err(DnsPacketError::Malformed("ответ обрезан (TC)".to_string()));
     }
 
+    if qdcount == 0 {
+        return Err(DnsPacketError::Mismatch("пустая секция вопроса"));
+    }
     let wanted = name.trim_end_matches('.').to_ascii_lowercase();
     let mut offset = 12usize;
     for _ in 0..qdcount {
@@ -212,12 +215,17 @@ pub fn parse_dns_response(
         if question != wanted {
             return Err(DnsPacketError::Mismatch("ответ на другой вопрос"));
         }
-        offset = next + 4;
-        if offset > payload.len() {
+        if next + 4 > payload.len() {
             return Err(DnsPacketError::Malformed(
                 "вопрос выходит за пределы пакета".to_string(),
             ));
         }
+        let qtype = u16::from_be_bytes([payload[next], payload[next + 1]]);
+        let qclass = u16::from_be_bytes([payload[next + 2], payload[next + 3]]);
+        if qtype != TYPE_A || qclass != CLASS_IN {
+            return Err(DnsPacketError::Mismatch("ответ на другой тип вопроса"));
+        }
+        offset = next + 4;
     }
 
     let mut cnames: Vec<(String, String)> = Vec::new();
@@ -566,7 +574,7 @@ impl Resolver {
             if attempt > 0 {
                 thread::sleep(Duration::from_millis(RETRY_PAUSE_MS * (attempt as u64)));
             }
-            let Ok((rcode, addresses)) = query_fn(name, round) else {
+            let Ok((rcode, addresses)) = query_fn(name, round.wrapping_add(attempt)) else {
                 continue;
             };
             if rcode == NOERROR {

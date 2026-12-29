@@ -21,20 +21,21 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
+    REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 use crate::error::{AppError, Result};
 use crate::platform::common::wired_beats_competitors;
 use crate::platform::windows::{
-    WindowsBackend, current_user_name_and_sid, delete_scheduled_task, ensure_elevated,
-    find_amnezia_exe, is_amnezia_gui_running_in_current_session, is_service_running,
-    register_scheduled_task_xml, run_install, to_wide,
+    WindowsBackend, current_user_name_and_sid, decode_reg_sz_bytes, delete_scheduled_task,
+    ensure_elevated, find_amnezia_exe, is_amnezia_gui_running_in_current_session,
+    is_service_running, reg_read_raw_value, register_scheduled_task_xml, run_install,
+    scheduled_task_exists, stop_scheduled_task, to_wide,
 };
 use crate::sync::{SyncOptions, run_sync};
 
-const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
+pub(crate) const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -602,9 +603,100 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
     Ok(())
 }
 
+pub(crate) fn cleanup_fast_startup_task_and_restore_autostart() -> Result<()> {
+    let _ = stop_scheduled_task(FAST_TASK_NAME);
+    let _ = delete_scheduled_task(FAST_TASK_NAME);
+    if scheduled_task_exists(FAST_TASK_NAME) {
+        return Err(AppError::Update(format!(
+            "Не удалось удалить Scheduled Task {FAST_TASK_NAME}."
+        )));
+    }
+
+    // Если в AmneziaVPN включён автозапуск/автоподключение, возвращаем штатную запись в HKCU\...\Run,
+    // которую `startup install` заменял на задачу AmneziaVPN-FastAutostart.
+    let conf_w = to_wide("Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf");
+    let mut conf_hk: HKEY = ptr::null_mut();
+    let mut should_restore_autostart = false;
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            conf_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut conf_hk,
+        )
+    } == ERROR_SUCCESS
+    {
+        let parse_bool = |name: &str| -> Option<bool> {
+            let (vt, raw) = reg_read_raw_value(conf_hk, name)?;
+            match vt {
+                REG_SZ | REG_EXPAND_SZ => {
+                    let s = decode_reg_sz_bytes(&raw);
+                    let t = s.trim();
+                    if t.eq_ignore_ascii_case("true") || t == "1" {
+                        Some(true)
+                    } else if t.eq_ignore_ascii_case("false") || t == "0" {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                REG_DWORD if raw.len() == 4 => {
+                    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0)
+                }
+                _ => None,
+            }
+        };
+        should_restore_autostart = match parse_bool("autoStart") {
+            Some(v) => v,
+            None => parse_bool("autoConnect").unwrap_or(false),
+        };
+        unsafe { RegCloseKey(conf_hk) };
+    }
+
+    if should_restore_autostart {
+        if let Ok(exe) = find_amnezia_exe() {
+            let run_subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+            let mut run_hk: HKEY = ptr::null_mut();
+            if unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    run_subkey.as_ptr(),
+                    0,
+                    ptr::null(),
+                    0,
+                    KEY_READ | KEY_SET_VALUE,
+                    ptr::null(),
+                    &mut run_hk,
+                    ptr::null_mut(),
+                )
+            } == ERROR_SUCCESS
+            {
+                if reg_read_raw_value(run_hk, "AmneziaVPN").is_none() {
+                    let amn_w = to_wide("AmneziaVPN");
+                    let cmd_w = to_wide(&format!("\"{}\" --autostart", exe.display()));
+                    let _ = unsafe {
+                        RegSetValueExW(
+                            run_hk,
+                            amn_w.as_ptr(),
+                            0,
+                            REG_SZ,
+                            cmd_w.as_ptr().cast::<u8>(),
+                            (cmd_w.len() * 2) as u32,
+                        )
+                    };
+                }
+                unsafe { RegCloseKey(run_hk) };
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run_fast_startup_uninstall() -> Result<()> {
     ensure_elevated("Для удаления задачи автозапуска нужны права администратора.")?;
-    let _ = delete_scheduled_task(FAST_TASK_NAME);
+    cleanup_fast_startup_task_and_restore_autostart()?;
     println!("Задача {FAST_TASK_NAME} удалена.");
     Ok(())
 }

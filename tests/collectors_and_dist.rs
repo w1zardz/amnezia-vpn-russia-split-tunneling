@@ -1240,6 +1240,104 @@ fn fit_full_list_build_options_and_byte_for_byte_dist_parity() {
 
     // Verify 100% byte-for-byte parity with committed dist/*
     verify_dist(repo_root()).unwrap();
+
+    // Verify verify_dist rejects CRLF mutation (#23)
+    let crlf_root = tempfile::tempdir().unwrap();
+    for sub in ["data/services", "config", "dist"] {
+        fs::create_dir_all(crlf_root.path().join(sub)).unwrap();
+    }
+    for dir_rel in ["config", "data", "data/services", "dist"] {
+        for entry in fs::read_dir(repo_root().join(dir_rel)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                fs::copy(
+                    entry.path(),
+                    crlf_root.path().join(dir_rel).join(entry.file_name()),
+                )
+                .unwrap();
+            }
+        }
+    }
+    verify_dist(crlf_root.path()).unwrap();
+    let lf_domains =
+        fs::read_to_string(crlf_root.path().join("dist/ru-direct-domains.txt")).unwrap();
+    fs::write(
+        crlf_root.path().join("dist/ru-direct-domains.txt"),
+        lf_domains.replace('\n', "\r\n"),
+    )
+    .unwrap();
+    assert!(
+        verify_dist(crlf_root.path()).is_err(),
+        "verify_dist must reject CRLF line endings in dist/*"
+    );
+}
+
+#[test]
+fn wg_allowed_ips_forms_exact_disjoint_2_pow_32_partition_and_dns_checks_qtype() {
+    use amnezia_route_sync::ipv4::{NON_ROUTABLE, collapse_cidrs};
+
+    // 1. Mathematical proof on committed dist:
+    // wg-allowed-ips.txt AND (ru-direct-ipv4.txt UNION NON_ROUTABLE) must be 100% disjoint
+    // and their union must equal the entire IPv4 space 0.0.0.0/0 (2^32 = 4,294,967,296 addresses)!
+    let wg_raw = fs::read_to_string(repo_root().join("dist/wg-allowed-ips.txt")).unwrap();
+    let wg_body = wg_raw
+        .trim()
+        .strip_prefix("AllowedIPs =")
+        .unwrap_or(&wg_raw);
+    let wg_nets: Vec<Ipv4Cidr> = wg_body
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Ipv4Cidr::parse_strict(s).unwrap())
+        .collect();
+    for pair in wg_nets.windows(2) {
+        assert!(
+            pair[0].end() < pair[1].start(),
+            "wg-allowed-ips networks must be strictly sorted and non-overlapping: {} vs {}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let ru_raw = fs::read_to_string(repo_root().join("dist/ru-direct-ipv4.txt")).unwrap();
+    let mut excluded_raw: Vec<Ipv4Cidr> = ru_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Ipv4Cidr::parse_strict(s).unwrap())
+        .collect();
+    for nr in NON_ROUTABLE {
+        excluded_raw.push(Ipv4Cidr::parse_strict(nr).unwrap());
+    }
+    let excluded = collapse_cidrs(excluded_raw);
+
+    let wg_sum: u64 = wg_nets.iter().map(|c| c.num_addresses()).sum();
+    let ex_sum: u64 = excluded.iter().map(|c| c.num_addresses()).sum();
+    assert_eq!(
+        wg_sum + ex_sum,
+        1u64 << 32,
+        "wg-allowed-ips ({wg_sum}) + excluded ({ex_sum}) must sum to 2^32"
+    );
+
+    let mut all = Vec::with_capacity(wg_nets.len() + excluded.len());
+    all.extend_from_slice(&wg_nets);
+    all.extend_from_slice(&excluded);
+    let universe = collapse_cidrs(all);
+    assert_eq!(universe.len(), 1);
+    assert_eq!(universe[0].to_string(), "0.0.0.0/0");
+
+    // 2. DNS parser must verify QCOUNT > 0 and QTYPE == A (1) / QCLASS == IN (1) (#17)
+    let mut pkt = build_query("gosuslugi.ru", 0x4242).unwrap();
+    pkt[2] = 0x81; // QR=1, RD=1
+    pkt[3] = 0x80; // RA=1, RCODE=0
+    // Mutate QTYPE from A (1) to AAAA (28)
+    let qlen = pkt.len();
+    pkt[qlen - 4] = 0;
+    pkt[qlen - 3] = 28;
+    assert!(matches!(
+        parse_dns_response(&pkt, 0x4242, "gosuslugi.ru"),
+        Err(DnsPacketError::Mismatch(_))
+    ));
 }
 
 #[test]

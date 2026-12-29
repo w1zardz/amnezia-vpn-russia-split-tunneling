@@ -195,8 +195,9 @@ fn dispatch(cli: Cli) -> Result<u8> {
             output_dir,
             sha256_file,
             repo,
+            tag,
         }) => {
-            run_render_bootstrap(&output_dir, &sha256_file, &repo)?;
+            run_render_bootstrap(&output_dir, &sha256_file, &repo, tag.as_deref())?;
             Ok(0)
         }
     }

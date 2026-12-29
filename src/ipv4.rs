@@ -301,6 +301,14 @@ pub fn parse_public_cidr(value: &str, where_label: &str) -> Result<Ipv4Cidr> {
 
 /// Точный аналог `ipaddress.collapse_addresses` за O(N log N).
 pub fn collapse_cidrs(networks: impl IntoIterator<Item = Ipv4Cidr>) -> Vec<Ipv4Cidr> {
+    collapse_cidrs_bounded(networks, 0)
+}
+
+/// Схлопывает перекрывающиеся и соседние сети за O(N log N), не объединяя блоки шире `min_prefix`.
+pub fn collapse_cidrs_bounded(
+    networks: impl IntoIterator<Item = Ipv4Cidr>,
+    min_prefix: u8,
+) -> Vec<Ipv4Cidr> {
     let mut sorted: Vec<Ipv4Cidr> = networks.into_iter().collect();
     if sorted.is_empty() {
         return sorted;
@@ -320,8 +328,8 @@ pub fn collapse_cidrs(networks: impl IntoIterator<Item = Ipv4Cidr>) -> Vec<Ipv4C
                 current = None;
                 break;
             }
-            // Если top и cur соседние одинакового префикса и образуют выровненный супернет.
-            if top.prefix == cur.prefix && top.prefix > 0 {
+            // Если top и cur соседние одинакового префикса и образуют выровненный супернет >= min_prefix.
+            if top.prefix == cur.prefix && top.prefix > min_prefix {
                 let top_count = top.num_addresses();
                 if (top.start() as u64) + top_count == (cur.start() as u64) {
                     let parent_prefix = top.prefix - 1;

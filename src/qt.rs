@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{AppError, Result};
+use crate::util::strip_utf8_bom;
 
 const QVARIANT_MAP: u32 = 8;
 const QSTRING: u32 = 10;
@@ -315,8 +316,14 @@ pub fn decode_linux_ini_variant(raw_value: &str) -> Result<BTreeMap<String, Vec<
                 if i >= bytes.len() {
                     break;
                 }
-                let ch = bytes[i];
-                i += 1;
+                let next_char = raw_value[i..].chars().next().unwrap();
+                i += next_char.len_utf8();
+                if !next_char.is_ascii() {
+                    // Неизвестный не-ASCII `\c` в Qt 6 пропускается по целому символу без нарушения границ UTF-8.
+                    chop_limit = unescaped.len();
+                    continue;
+                }
+                let ch = next_char as u8;
                 let mapped = match ch {
                     b'a' => Some(0x07u8),
                     b'b' => Some(0x08u8),
@@ -464,10 +471,15 @@ fn strip_unquoted_ini_comment(value: &str) -> &str {
 }
 
 /// Читает ключ внутри секции `[section]` Qt INI-файла (без разрушения структуры файла).
+/// Поздние записи и явная секция `[section]` перекрывают ранние записи из `[General]`.
 pub fn read_qt_ini_value(ini_text: &str, section: &str, key: &str) -> Option<String> {
+    let ini_text = strip_utf8_bom(ini_text);
     let mut current_section = "";
     let prefix_backslash = format!("{section}\\{key}");
     let prefix_slash = format!("{section}/{key}");
+    let mut from_general: Option<String> = None;
+    let mut from_section: Option<String> = None;
+
     for raw_line in ini_text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
@@ -481,24 +493,27 @@ pub fn read_qt_ini_value(ini_text: &str, section: &str, key: &str) -> Option<Str
             let k_trim = k.trim();
             let in_general =
                 current_section.is_empty() || current_section.eq_ignore_ascii_case("General");
-            if (current_section == section && k_trim == key)
-                || (in_general && (k_trim == prefix_backslash || k_trim == prefix_slash))
-            {
+            if current_section == section && k_trim == key {
                 let clean = strip_unquoted_ini_comment(v.trim_end_matches('\r')).trim();
-                return Some(clean.to_string());
+                from_section = Some(clean.to_string());
+            } else if in_general && (k_trim == prefix_backslash || k_trim == prefix_slash) {
+                let clean = strip_unquoted_ini_comment(v.trim_end_matches('\r')).trim();
+                from_general = Some(clean.to_string());
             }
         }
     }
-    None
+    from_section.or(from_general)
 }
 
 /// Хирургически обновляет или вставляет ключи внутри секции `[section]` Qt INI-файла,
-/// полностью сохраняя все прочие секции (`[Servers]`, комментарии, порядок строк и переносы).
+/// полностью сохраняя все прочие секции (`[Servers]`, комментарии, порядок строк и переносы)
+/// и очищая устаревшие дубликаты `Section\key` из `[General]`.
 pub fn patch_qt_ini_section(
     ini_text: &str,
     section: &str,
     updates: &[(&str, Option<&str>)],
 ) -> String {
+    let ini_text = strip_utf8_bom(ini_text);
     let eol = if ini_text.contains("\r\n") {
         "\r\n"
     } else {
@@ -509,6 +524,7 @@ pub fn patch_qt_ini_section(
     let mut current_section = String::new();
     let mut found_section = false;
     let mut applied: Vec<bool> = vec![false; updates.len()];
+    let is_non_general_target = !section.eq_ignore_ascii_case("General");
 
     let flush_remaining_in_section = |out: &mut Vec<String>, applied_flags: &mut [bool]| {
         for (idx, &(k, v_opt)) in updates.iter().enumerate() {
@@ -528,7 +544,7 @@ pub fn patch_qt_ini_section(
             if current_section == section {
                 flush_remaining_in_section(&mut out_lines, &mut applied);
             }
-            current_section = trimmed[1..trimmed.len() - 1].to_string();
+            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
             if current_section == section {
                 found_section = true;
             }
@@ -536,17 +552,30 @@ pub fn patch_qt_ini_section(
             continue;
         }
 
-        if current_section == section && !trimmed.starts_with(';') && !trimmed.starts_with('#') {
+        if !trimmed.starts_with(';') && !trimmed.starts_with('#') {
             if let Some((k, _)) = line.split_once('=') {
                 let k_trim = k.trim();
-                if let Some(pos) = updates.iter().position(|&(uk, _)| uk == k_trim) {
-                    if !applied[pos] {
-                        if let Some(new_val) = updates[pos].1 {
-                            out_lines.push(format!("{k_trim}={new_val}"));
-                        }
-                        applied[pos] = true;
-                    }
+                let in_general =
+                    current_section.is_empty() || current_section.eq_ignore_ascii_case("General");
+                if is_non_general_target
+                    && in_general
+                    && updates.iter().any(|&(uk, _)| {
+                        k_trim == format!("{section}\\{uk}") || k_trim == format!("{section}/{uk}")
+                    })
+                {
+                    // Удаляем устаревший дубликат `Section\key` из `[General]`, чтобы не конфликтовал с `[Section]`.
                     continue;
+                }
+                if current_section == section {
+                    if let Some(pos) = updates.iter().position(|&(uk, _)| uk == k_trim) {
+                        if !applied[pos] {
+                            if let Some(new_val) = updates[pos].1 {
+                                out_lines.push(format!("{k_trim}={new_val}"));
+                            }
+                            applied[pos] = true;
+                        }
+                        continue;
+                    }
                 }
             }
         }

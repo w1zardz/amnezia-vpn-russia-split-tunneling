@@ -144,6 +144,9 @@ jobs:
       - name: Build Linux static musl binary
         if: matrix.kind == 'linux-musl'
         run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            cargo test --all-targets --locked
+          fi
           mkdir -p dist-bin
           cargo build --release --locked --target "${{ matrix.target }}"
           install -m 755 "target/${{ matrix.target }}/release/amnezia-route-sync" "dist-bin/${{ matrix.artifact }}"
@@ -153,6 +156,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
+          cargo test --all-targets --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "target/x86_64-pc-windows-msvc/release/amnezia-route-sync.exe" "dist-bin/${{ matrix.artifact }}" -Force
@@ -160,6 +165,7 @@ jobs:
       - name: Build macOS Universal2 binary (arm64 + x86_64)
         if: matrix.kind == 'macos-universal'
         run: |
+          cargo test --all-targets --locked
           mkdir -p dist-bin
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
@@ -257,17 +263,20 @@ jobs:
           done
 
       - name: Render verified bootstrap installers
+        id: tag_meta
         run: |
           SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
           BOOT_DIR="${RUNNER_TEMP}/boot"
+          TAG="ru-direct-$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           "${SYNC_BIN}" render-bootstrap \
             --output-dir "${BOOT_DIR}" \
-            --sha256-file "${RUNNER_TEMP}/bin/SHA256SUMS"
-          bash -n \
-            "${BOOT_DIR}/install-macos.command" \
-            "${BOOT_DIR}/uninstall-macos.sh" \
-            "${BOOT_DIR}/install-linux.sh" \
-            "${BOOT_DIR}/uninstall-linux.sh"
+            --sha256-file "${RUNNER_TEMP}/bin/SHA256SUMS" \
+            --tag "${TAG}"
+          bash -n "${BOOT_DIR}/install-macos.command"
+          bash -n "${BOOT_DIR}/uninstall-macos.sh"
+          sh -n "${BOOT_DIR}/install-linux.sh"
+          sh -n "${BOOT_DIR}/uninstall-linux.sh"
           (cd "${BOOT_DIR}" && zip -qj install-macos.zip install-macos.command)
 
       - name: Detect changed routing assets
@@ -277,6 +286,9 @@ jobs:
             dist/amnezia-ru-direct-ip.json dist/ru-direct-domains.txt dist/ru-direct-ipv4.txt \
             dist/wg-allowed-ips.txt dist/happ-ru-direct.json; then
             echo "routes=false" >> "$GITHUB_OUTPUT"
+            if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+              git checkout -- dist/manifest.json dist/RELEASE_NOTES.md
+            fi
           else
             echo "routes=true" >> "$GITHUB_OUTPUT"
           fi
@@ -304,7 +316,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="ru-direct-$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          TAG="${{ steps.tag_meta.outputs.tag }}"
           DAY="$(date -u +%d.%m.%Y)"
           sed "s/{{DATE}}/${DAY}/" .github/release-header.md > "${RUNNER_TEMP}/notes.md"
           cat dist/RELEASE_NOTES.md >> "${RUNNER_TEMP}/notes.md"
@@ -336,6 +348,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
             gh release list --limit 200 --json tagName --jq '.[].tagName' |
               grep -E '^ru-direct-' |
+              tail -n +6 |
               while read -r old; do
                 [ "${old}" = "${TAG}" ] || gh release delete "${old}" --cleanup-tag --yes
               done

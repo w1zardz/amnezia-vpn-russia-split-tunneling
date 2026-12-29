@@ -454,7 +454,7 @@ fn stop_windows_service_hard(service_name: &str, timeout: Duration) -> Result<()
 
 // --- Named Pipe IPC (\\.\pipe\amneziavpn) ------------------------------------
 
-fn query_amnezia_pipe(json_line: &str, timeout_ms: u32) -> Option<serde_json::Value> {
+fn query_amnezia_pipe_blocking(json_line: &str, timeout_ms: u32) -> Option<serde_json::Value> {
     let pipe_w = to_wide(AMNEZIA_PIPE_NAME);
     if unsafe { WaitNamedPipeW(pipe_w.as_ptr(), timeout_ms) } == 0 {
         // Pipe может быть уже свободен и не требовать ожидания, пробуем CreateFileW напрямую.
@@ -523,6 +523,16 @@ fn query_amnezia_pipe(json_line: &str, timeout_ms: u32) -> Option<serde_json::Va
     let text = String::from_utf8_lossy(&resp_buf[..total]);
     let first_line = text.lines().next()?.trim();
     serde_json::from_str(first_line).ok()
+}
+
+fn query_amnezia_pipe(json_line: &str, timeout_ms: u32) -> Option<serde_json::Value> {
+    let req_line = json_line.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(query_amnezia_pipe_blocking(&req_line, timeout_ms));
+    });
+    let hard_cap = Duration::from_millis(u64::from(timeout_ms.max(500)) + 1_500);
+    rx.recv_timeout(hard_cap).ok().flatten()
 }
 
 fn test_daemon_handshake() -> bool {
@@ -849,7 +859,7 @@ pub fn find_amnezia_exe() -> Result<PathBuf> {
     ))
 }
 
-fn clean_windows_path(p: PathBuf) -> PathBuf {
+pub(crate) fn clean_windows_path(p: PathBuf) -> PathBuf {
     let raw = p.to_string_lossy();
     match raw.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
@@ -2538,6 +2548,10 @@ fn build_sync_task_xml(
         args.push("--source".to_string());
         args.push(format!("\"{src}\""));
     }
+    if let Some(ref sd) = sync_opts.state_dir {
+        args.push("--state-dir".to_string());
+        args.push(format!("\"{}\"", sd.display()));
+    }
     if sync_opts.server_index >= 0 {
         args.push("--server-index".to_string());
         args.push(sync_opts.server_index.to_string());
@@ -2636,13 +2650,33 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
         }
     }
 
+    let effective_state_dir = if let Some(ref sd) = normalized_opts.state_dir {
+        let sd_raw = sd.to_string_lossy();
+        if sd_raw.contains(['"', '\r', '\n']) {
+            return Err(AppError::Update(
+                "Путь --state-dir не должен содержать кавычки или переносы строк.".to_string(),
+            ));
+        }
+        fs::create_dir_all(sd)?;
+        let abs = clean_windows_path(sd.canonicalize().unwrap_or_else(|_| sd.clone()));
+        normalized_opts.state_dir = Some(abs.clone());
+        abs
+    } else {
+        install_dir.clone()
+    };
+
     let _ = stop_scheduled_task(&task_name);
 
     // Докатываем прерванную транзакцию, если осталась
-    if install_dir.join(backend.journal_filename()).is_file() {
+    if effective_state_dir
+        .join(backend.journal_filename())
+        .is_file()
+    {
         let rec = SyncOptions {
             recover_only: true,
             allow_vpn_reconnect: normalized_opts.allow_vpn_reconnect,
+            keep_clients_open: normalized_opts.keep_clients_open,
+            state_dir: normalized_opts.state_dir.clone(),
             ..Default::default()
         };
         run_sync(&backend, &rec)?;
@@ -2654,15 +2688,14 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     let mut dry_opts = normalized_opts.clone();
     dry_opts.dry_run = true;
     dry_opts.allow_vpn_reconnect = false;
+    dry_opts.keep_clients_open = false;
     dry_opts.prepared_plan = Some(prepared_path.clone());
     run_sync(&backend, &dry_opts)?;
 
     fs::create_dir_all(&install_dir)?;
     let current_exe = std::env::current_exe()?;
-    if current_exe != target_exe {
-        let bytes = fs::read(&current_exe)?;
-        atomic_write_executable(&target_exe, &bytes)?;
-    }
+    replace_windows_executable(&current_exe, &target_exe)?;
+    let _ = fs::remove_file(target_exe.with_extension("old.exe"));
     // Очищаем устаревший скрипт v2, если он оставался
     let _ = fs::remove_file(install_dir.join("update-amnezia-routes.ps1"));
 
@@ -2680,7 +2713,7 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     run_sync(&backend, &initial_opts)?;
 
     println!("Установлено: {}", target_exe.display());
-    if install_dir.join("deferred-update.json").is_file() {
+    if effective_state_dir.join("deferred-update.json").is_file() {
         println!(
             "Первичное применение отложено: VPN работает. Проверенный список сохранён в deferred-update.json."
         );
@@ -2726,6 +2759,10 @@ pub fn run_uninstall() -> Result<()> {
         ));
     }
 
+    if scheduled_task_exists(startup::FAST_TASK_NAME) {
+        let _ = startup::cleanup_fast_startup_task_and_restore_autostart();
+    }
+
     let journal_path = install_dir.join(backend.journal_filename());
     if journal_path.is_file() {
         let rec = SyncOptions {
@@ -2754,49 +2791,24 @@ pub fn run_uninstall() -> Result<()> {
         ));
     }
 
+    let smb_backup_path = install_dir.join(SMB_STATE_FILE);
+    let mut preserve_smb_backup = false;
     if let Err(err) = run_smb_restore(&install_dir) {
         eprintln!("ПРЕДУПРЕЖДЕНИЕ: прежний SMB multichannel не восстановлен: {err}");
+        if smb_backup_path.is_file() {
+            eprintln!(
+                "Резервная копия SMB сохранена: {} (для повторного восстановления: amnezia-route-sync smb restore).",
+                smb_backup_path.display()
+            );
+            preserve_smb_backup = true;
+        }
     }
     drop(lock);
 
-    if install_dir.exists() {
-        // Если текущий процесс запущен прямо из %LOCALAPPDATA%\AmneziaRouteSync\amnezia-route-sync.exe,
-        // Windows не даст удалить исполняемый EXE синхронно — удаляем все файлы состояния, а сам EXE планируем через cmd.
-        let current_exe = std::env::current_exe().ok();
-        let target_exe = install_dir.join("amnezia-route-sync.exe");
-        let running_from_install = current_exe
-            .as_ref()
-            .is_some_and(|cur| cur.eq_ignore_ascii_case_path(&target_exe));
-
-        if running_from_install {
-            for entry in fs::read_dir(&install_dir)? {
-                let entry = entry?;
-                let p = entry.path();
-                if p.eq_ignore_ascii_case_path(&target_exe) {
-                    continue;
-                }
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-            let sys_root =
-                std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-            let cmd_exe = Path::new(&sys_root).join("System32").join("cmd.exe");
-            let cleanup_arg = format!(
-                "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{}\" & rmdir /q \"{}\"",
-                target_exe.display(),
-                install_dir.display()
-            );
-            let _ = Command::new(cmd_exe)
-                .raw_arg(cleanup_arg)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        } else {
-            fs::remove_dir_all(&install_dir)?;
-        }
-    }
+    remove_install_dir_respecting_running_exe(
+        &install_dir,
+        preserve_smb_backup.then_some(smb_backup_path.as_path()),
+    )?;
 
     println!(
         "Автоматизация удалена. Список RU Direct остался в AmneziaVPN — очистите его в интерфейсе приложения при необходимости."
@@ -2804,14 +2816,113 @@ pub fn run_uninstall() -> Result<()> {
     Ok(())
 }
 
-trait PathEqIgnoreCase {
+pub(crate) fn replace_windows_executable(current_exe: &Path, target_exe: &Path) -> Result<()> {
+    if current_exe.eq_ignore_ascii_case_path(target_exe) {
+        return Ok(());
+    }
+    let bytes = fs::read(current_exe)?;
+    let mut last_err = None;
+    for attempt in 0..8u32 {
+        match atomic_write_executable(target_exe, &bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt == 3 && target_exe.exists() {
+                    let old_exe = target_exe.with_extension("old.exe");
+                    let _ = fs::remove_file(&old_exe);
+                    if fs::rename(target_exe, &old_exe).is_ok() {
+                        if atomic_write_executable(target_exe, &bytes).is_ok() {
+                            let _ = fs::remove_file(&old_exe);
+                            return Ok(());
+                        }
+                        let _ = fs::rename(&old_exe, target_exe);
+                    }
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        AppError::Update(format!("Не удалось обновить {}", target_exe.display()))
+    }))
+}
+
+pub(crate) fn remove_install_dir_respecting_running_exe(
+    install_dir: &Path,
+    preserve_file: Option<&Path>,
+) -> Result<()> {
+    if !install_dir.exists() {
+        return Ok(());
+    }
+    let current_exe = std::env::current_exe().ok();
+    let target_exe = install_dir.join("amnezia-route-sync.exe");
+    let running_from_install = current_exe
+        .as_ref()
+        .is_some_and(|cur| cur.eq_ignore_ascii_case_path(&target_exe));
+
+    if !running_from_install && preserve_file.is_none() {
+        fs::remove_dir_all(install_dir)?;
+        return Ok(());
+    }
+
+    for entry in fs::read_dir(install_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if running_from_install && p.eq_ignore_ascii_case_path(&target_exe) {
+            continue;
+        }
+        if preserve_file.is_some_and(|keep| p.eq_ignore_ascii_case_path(keep)) {
+            continue;
+        }
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+
+    if running_from_install {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let cmd_exe = Path::new(&sys_root).join("System32").join("cmd.exe");
+        let cleanup_arg = if preserve_file.is_some() {
+            format!(
+                "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{}\"",
+                target_exe.display()
+            )
+        } else {
+            format!(
+                "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"{}\" & rmdir /q \"{}\"",
+                target_exe.display(),
+                install_dir.display()
+            )
+        };
+        let _ = Command::new(cmd_exe)
+            .raw_arg(cleanup_arg)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    Ok(())
+}
+
+pub(crate) trait PathEqIgnoreCase {
     fn eq_ignore_ascii_case_path(&self, other: &Path) -> bool;
+}
+
+fn normalized_win_path_key(path: &Path) -> String {
+    let resolved = path
+        .canonicalize()
+        .map(clean_windows_path)
+        .unwrap_or_else(|_| clean_windows_path(path.to_path_buf()));
+    resolved
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 impl PathEqIgnoreCase for Path {
     fn eq_ignore_ascii_case_path(&self, other: &Path) -> bool {
-        self.to_string_lossy()
-            .eq_ignore_ascii_case(&other.to_string_lossy())
+        normalized_win_path_key(self) == normalized_win_path_key(other)
     }
 }
 

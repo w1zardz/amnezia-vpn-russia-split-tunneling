@@ -9,6 +9,7 @@ use crate::sync::SyncOptions;
 #[command(
     name = "amnezia-route-sync",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Единый кроссплатформенный сборщик, автообновлятор маршрутов RU Direct и WFP-защитник для AmneziaVPN (Windows, macOS, Linux)"
 )]
 pub struct Cli {
@@ -293,6 +294,9 @@ pub enum Commands {
         sha256_file: PathBuf,
         #[arg(long, default_value = DEFAULT_REPO)]
         repo: String,
+        /// Неизменяемый тег релиза (привязывает URL бинарника к конкретному тегу вместо latest)
+        #[arg(long)]
+        tag: Option<String>,
     },
 }
 

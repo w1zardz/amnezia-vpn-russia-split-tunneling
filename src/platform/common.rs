@@ -283,13 +283,17 @@ pub fn apply_linux_conf_routing_state(ini_text: &str, desired: &RoutingState) ->
 }
 
 pub fn hash_linux_conf_servers_section(ini_text: &str) -> String {
+    let ini_text = crate::util::strip_utf8_bom(ini_text);
     let mut hasher = Sha256::new();
     let mut in_servers = false;
     for raw_line in ini_text.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = &trimmed[1..trimmed.len() - 1];
-            in_servers = sec == "Servers" || sec.starts_with("Servers/");
+            let sec = &trimmed[1..trimmed.len() - 1].trim();
+            in_servers = *sec == "Servers" || sec.starts_with("Servers/");
         }
         if in_servers {
             hasher.update(trimmed.as_bytes());

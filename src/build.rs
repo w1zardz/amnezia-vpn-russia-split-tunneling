@@ -1083,7 +1083,12 @@ pub fn verify_dist(root: &Path) -> Result<()> {
     })?;
 
     for name in DIST_HASHED_FILES {
-        let committed = normalize_lf(&fs::read(paths.dist_dir.join(name))?);
+        let committed = fs::read(paths.dist_dir.join(name))?;
+        if committed.contains(&b'\r') {
+            return Err(AppError::Build(format!(
+                "dist/{name} содержит CRLF (\\r); артефакты dist должны храниться строго с LF"
+            )));
+        }
         let rebuilt = fs::read(temp_dir.path().join(name))?;
         if committed != rebuilt {
             return Err(AppError::Build(format!(
@@ -1105,7 +1110,12 @@ pub fn verify_dist(root: &Path) -> Result<()> {
     }
 
     for meta_file in ["manifest.json", "RELEASE_NOTES.md"] {
-        let committed_meta = normalize_lf(&fs::read(paths.dist_dir.join(meta_file))?);
+        let committed_meta = fs::read(paths.dist_dir.join(meta_file))?;
+        if committed_meta.contains(&b'\r') {
+            return Err(AppError::Build(format!(
+                "dist/{meta_file} содержит CRLF (\\r); артефакты dist должны храниться строго с LF"
+            )));
+        }
         let rebuilt_meta = fs::read(temp_dir.path().join(meta_file))?;
         if committed_meta != rebuilt_meta {
             return Err(AppError::Build(format!(
@@ -1119,18 +1129,4 @@ pub fn verify_dist(root: &Path) -> Result<()> {
         committed_manifest.entries, committed_manifest.routing.full.compacted
     );
     Ok(())
-}
-
-fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
-    if !bytes.contains(&b'\r') {
-        return bytes.to_vec();
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        out.push(b);
-    }
-    out
 }

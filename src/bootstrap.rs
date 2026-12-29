@@ -39,7 +39,15 @@ pub fn parse_sha256sums(text: &str) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
-pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String {
+fn release_download_base(repo: &str, tag: Option<&str>) -> String {
+    match tag.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("https://github.com/{repo}/releases/download/{t}"),
+        None => format!("https://github.com/{repo}/releases/latest/download"),
+    }
+}
+
+pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str, tag: Option<&str>) -> String {
+    let dl_base = release_download_base(repo, tag);
     let (title, subcmd, done_msg) = if action == "uninstall" {
         (
             "Российские сайты без VPN — отключение автообновления AmneziaVPN",
@@ -58,6 +66,7 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         "chcp 65001 >nul",
         "setlocal",
         "set \"RESULT=0\"",
+        "set \"WORK=\"",
         &format!("title {title}"),
         "",
         "net session >nul 2>&1",
@@ -69,9 +78,7 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         ")",
         "",
         &format!("set \"EXPECTED_SHA={sha256_win}\""),
-        &format!(
-            "set \"BIN_URL=https://github.com/{repo}/releases/latest/download/{BIN_WINDOWS_X64}\""
-        ),
+        &format!("set \"BIN_URL={dl_base}/{BIN_WINDOWS_X64}\""),
         "set \"LOCAL_BIN=%LOCALAPPDATA%\\AmneziaRouteSync\\amnezia-route-sync.exe\"",
         "",
         if action == "uninstall" {
@@ -111,7 +118,13 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
     lines.join("\r\n")
 }
 
-pub fn render_macos_command(repo: &str, sha256_mac: &str, action: &str) -> String {
+pub fn render_macos_command(
+    repo: &str,
+    sha256_mac: &str,
+    action: &str,
+    tag: Option<&str>,
+) -> String {
+    let dl_base = release_download_base(repo, tag);
     let subcmd = if action == "uninstall" {
         "uninstall"
     } else {
@@ -123,7 +136,7 @@ pub fn render_macos_command(repo: &str, sha256_mac: &str, action: &str) -> Strin
 set -Eeuo pipefail
 
 EXPECTED_SHA="{sha256_mac}"
-BIN_URL="https://github.com/{repo}/releases/latest/download/{BIN_MACOS_UNIVERSAL}"
+BIN_URL="{dl_base}/{BIN_MACOS_UNIVERSAL}"
 LOCAL_BIN="${{HOME}}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync"
 WORK=""
 
@@ -175,7 +188,14 @@ pause_on_exit 0
     )
 }
 
-pub fn render_linux_sh(repo: &str, sha256_x64: &str, sha256_arm64: &str, action: &str) -> String {
+pub fn render_linux_sh(
+    repo: &str,
+    sha256_x64: &str,
+    sha256_arm64: &str,
+    action: &str,
+    tag: Option<&str>,
+) -> String {
+    let dl_base = release_download_base(repo, tag);
     let subcmd = if action == "uninstall" {
         "uninstall"
     } else {
@@ -220,7 +240,7 @@ TMP_BASE="${{TMP_BASE%/}}"
 WORK="$(mktemp -d "${{TMP_BASE:-/tmp}}/amnezia-route-sync.XXXXXX")"
 trap 'rm -rf -- "${{WORK}}"' EXIT INT TERM
 TARGET_BIN="${{WORK}}/amnezia-route-sync"
-BIN_URL="https://github.com/{repo}/releases/latest/download/${{ASSET}}"
+BIN_URL="{dl_base}/${{ASSET}}"
 
 echo "Скачиваю нативный клиент ${{ASSET}}..."
 if command -v curl >/dev/null 2>&1; then
@@ -242,7 +262,12 @@ chmod 700 "${{TARGET_BIN}}"
     )
 }
 
-pub fn run_render_bootstrap(output_dir: &Path, sha256_file: &Path, repo: &str) -> Result<()> {
+pub fn run_render_bootstrap(
+    output_dir: &Path,
+    sha256_file: &Path,
+    repo: &str,
+    tag: Option<&str>,
+) -> Result<()> {
     let raw = fs::read_to_string(sha256_file)?;
     let sums = parse_sha256sums(&raw)?;
 
@@ -264,27 +289,27 @@ pub fn run_render_bootstrap(output_dir: &Path, sha256_file: &Path, repo: &str) -
 
     atomic_write(
         &output_dir.join("install-windows.bat"),
-        render_windows_bat(repo, sha_win, "install").as_bytes(),
+        render_windows_bat(repo, sha_win, "install", tag).as_bytes(),
     )?;
     atomic_write(
         &output_dir.join("uninstall-windows.bat"),
-        render_windows_bat(repo, sha_win, "uninstall").as_bytes(),
+        render_windows_bat(repo, sha_win, "uninstall", tag).as_bytes(),
     )?;
     atomic_write_executable(
         &output_dir.join("install-macos.command"),
-        render_macos_command(repo, sha_mac, "install").as_bytes(),
+        render_macos_command(repo, sha_mac, "install", tag).as_bytes(),
     )?;
     atomic_write_executable(
         &output_dir.join("uninstall-macos.sh"),
-        render_macos_command(repo, sha_mac, "uninstall").as_bytes(),
+        render_macos_command(repo, sha_mac, "uninstall", tag).as_bytes(),
     )?;
     atomic_write_executable(
         &output_dir.join("install-linux.sh"),
-        render_linux_sh(repo, sha_lin_x64, sha_lin_arm64, "install").as_bytes(),
+        render_linux_sh(repo, sha_lin_x64, sha_lin_arm64, "install", tag).as_bytes(),
     )?;
     atomic_write_executable(
         &output_dir.join("uninstall-linux.sh"),
-        render_linux_sh(repo, sha_lin_x64, sha_lin_arm64, "uninstall").as_bytes(),
+        render_linux_sh(repo, sha_lin_x64, sha_lin_arm64, "uninstall", tag).as_bytes(),
     )?;
 
     println!(
