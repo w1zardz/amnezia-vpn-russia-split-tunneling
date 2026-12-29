@@ -841,12 +841,20 @@ pub fn find_amnezia_exe() -> Result<PathBuf> {
 
     for cand in candidates {
         if cand.is_file() {
-            return cand.canonicalize().or(Ok(cand));
+            return Ok(cand.canonicalize().map(clean_windows_path).unwrap_or(cand));
         }
     }
     Err(AppError::Update(
         "Не найден AmneziaVPN.exe. Установите AmneziaVPN 5.x и повторите.".to_string(),
     ))
+}
+
+fn clean_windows_path(p: PathBuf) -> PathBuf {
+    let raw = p.to_string_lossy();
+    match raw.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => p,
+    }
 }
 
 fn read_pe_product_version(exe_path: &Path) -> Result<String> {
@@ -2624,12 +2632,7 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
             let abs = Path::new(src)
                 .canonicalize()
                 .map_err(|_| AppError::Update(format!("Не найден локальный источник: {src}")))?;
-            let raw_abs = abs.to_string_lossy();
-            let clean_abs = match raw_abs.strip_prefix(r"\\?\") {
-                Some(rest) if !rest.starts_with(r"UNC\") => rest.to_string(),
-                _ => raw_abs.into_owned(),
-            };
-            normalized_opts.source = Some(clean_abs);
+            normalized_opts.source = Some(clean_windows_path(abs).to_string_lossy().into_owned());
         }
     }
 

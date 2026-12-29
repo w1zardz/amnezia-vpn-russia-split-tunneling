@@ -1098,4 +1098,216 @@ fn windows_isolated_registry_sync_and_wfp_guard_validation() {
     .unwrap();
     run_guard_validate_config(&guard_cfg).unwrap();
     run_guard_self_test_watch().unwrap();
+
+    // Non-ASCII drive prefix before `:\` must return a clean Guard error without UTF-8 byte-slice panic
+    let bad_guard_cfg = tmp.path().join("bad-programs.txt");
+    fs::write(&bad_guard_cfg, "A|AmneziaVPN\nD|Я:\\Program Files\\App\\\n").unwrap();
+    assert!(run_guard_validate_config(&bad_guard_cfg).is_err());
+}
+
+#[test]
+fn no_restart_fails_immediately_without_deferring_when_amnezia_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let list_path = tmp.path().join("list.json");
+    write_valid_import_json(&list_path, &[], &["8.8.8.0/24"]);
+
+    let backend = MockBackend::new_ip_only();
+    let err = run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_path.to_string_lossy().into_owned()),
+            no_restart: true,
+            allow_vpn_reconnect: false,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        !err.is_deferred(),
+        "--no-restart must fail directly instead of returning UpdateDeferred: {err}"
+    );
+    assert!(
+        !state_dir.join("deferred-update.json").exists(),
+        "--no-restart must not write deferred-update.json"
+    );
+    assert!(backend.calls.borrow().is_empty());
+}
+
+#[test]
+fn apply_deferred_rejects_broad_or_nonpublic_cidrs_and_carves_protected_ips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let backend = MockBackend::new_ip_only();
+    *backend.session.borrow_mut() = SessionState {
+        gui_running: false,
+        connected: false,
+        auto_connect: true,
+        server_index: 0,
+    };
+
+    let mut base_entries = Vec::with_capacity(70);
+    for i in 0..60u32 {
+        let o2 = ((i * 2) / 256) as u8 + 136;
+        let o3 = ((i * 2) % 256) as u8;
+        base_entries.push(format!("5.{o2}.{o3}.0/24"));
+    }
+
+    // 1. Reject 0.0.0.0/0, /8 wider than MIN_PREFIXLEN (/12), loopback, and non-canonical RFC1918 subnet
+    for bad_cidr in ["0.0.0.0/0", "8.0.0.0/8", "127.0.0.0/24", "192.168.1.0/24"] {
+        let mut tampered = base_entries.clone();
+        tampered.push(bad_cidr.to_string());
+        let doc = serde_json::json!({
+            "version": 1,
+            "deferred": true,
+            "source": "https://example.test/list.json",
+            "entries": tampered,
+        });
+        fs::write(
+            state_dir.join("deferred-update.json"),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let res = run_sync(
+            &backend,
+            &SyncOptions {
+                apply_deferred: true,
+                state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            res.is_err(),
+            "apply-deferred must reject tampered CIDR {bad_cidr}"
+        );
+        assert!(
+            !backend.state.borrow().sites.contains_key(bad_cidr),
+            "tampered CIDR {bad_cidr} must never reach routing state"
+        );
+    }
+
+    // 2. Valid deferred list + protected-ips.json added after deferral -> carves protected IP & preserves RFC1918 local subnets
+    let protected_ip: std::net::Ipv4Addr = "5.255.255.77".parse().unwrap();
+    fs::write(
+        state_dir.join("protected-ips.json"),
+        r#"{"protected_ips": ["5.255.255.77"]}"#,
+    )
+    .unwrap();
+
+    let mut valid_entries = base_entries;
+    valid_entries.push("5.255.255.0/24".to_string());
+    valid_entries.push("10.0.0.0/8".to_string());
+    valid_entries.push("192.168.0.0/16".to_string());
+    let valid_doc = serde_json::json!({
+        "version": 1,
+        "deferred": true,
+        "source": "https://example.test/list.json",
+        "entries": valid_entries,
+    });
+    fs::write(
+        state_dir.join("deferred-update.json"),
+        serde_json::to_vec_pretty(&valid_doc).unwrap(),
+    )
+    .unwrap();
+
+    run_sync(
+        &backend,
+        &SyncOptions {
+            apply_deferred: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(!state_dir.join("deferred-update.json").exists());
+    let applied_sites = backend.state.borrow().sites.clone();
+    assert!(!applied_sites.contains_key("5.255.255.0/24"));
+    assert!(applied_sites.contains_key("5.255.255.76/32"));
+    assert!(applied_sites.contains_key("5.255.255.78/31"));
+    assert!(applied_sites.contains_key("10.0.0.0/8"));
+    assert!(applied_sites.contains_key("192.168.0.0/16"));
+    for key in applied_sites.keys() {
+        if let Ok(cidr) = amnezia_route_sync::ipv4::Ipv4Cidr::parse_strict(key) {
+            assert!(
+                !cidr.contains_addr(protected_ip),
+                "applied deferred CIDR {cidr} must not cover protected IP {protected_ip}"
+            );
+        }
+    }
+
+    // 3. Reject deferred list covering more than MAX_ADDRESSES (address-space flood via /12 blocks)
+    let mut flood_entries = Vec::with_capacity(50);
+    for i in 0..45u8 {
+        let first = 80 + (i / 16);
+        let second = (i % 16) * 16;
+        flood_entries.push(format!("{first}.{second}.0.0/12"));
+    }
+    fs::write(
+        state_dir.join("deferred-update.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "deferred": true,
+            "source": "https://example.test/flood.json",
+            "entries": flood_entries,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        run_sync(
+            &backend,
+            &SyncOptions {
+                apply_deferred: true,
+                state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .is_err(),
+        "apply-deferred must reject excessive total IPv4 address space"
+    );
+
+    // 4. Linux/macOS --with-domains deferred list with 2,200 entries (> 2,000, <= 4,000) applies cleanly
+    let mut with_domains_entries = Vec::with_capacity(2210);
+    for i in 0..1600u32 {
+        with_domains_entries.push(format!("svc-{i}.example.ru"));
+    }
+    for i in 0..600u32 {
+        let o1 = 77 + ((i * 2) / 65536) as u8;
+        let o2 = (((i * 2) % 65536) / 256) as u8;
+        let o3 = ((i * 2) % 256) as u8;
+        with_domains_entries.push(format!("{o1}.{o2}.{o3}.0/24"));
+    }
+    fs::write(
+        state_dir.join("deferred-update.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "deferred": true,
+            "source": "https://example.test/full-domains.json",
+            "entries": with_domains_entries,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_sync(
+        &backend,
+        &SyncOptions {
+            apply_deferred: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        backend
+            .state
+            .borrow()
+            .sites
+            .contains_key("svc-1599.example.ru")
+    );
 }

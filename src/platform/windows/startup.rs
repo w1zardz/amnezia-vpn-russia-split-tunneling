@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR};
+use windows_sys::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS, NO_ERROR,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry,
@@ -35,7 +37,7 @@ use crate::sync::{SyncOptions, run_sync};
 const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BootNetworkState {
     pub any_physical_ready: bool,
     pub wired_adapter_present: bool,
@@ -127,6 +129,7 @@ pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut last_rc = ERROR_BUFFER_OVERFLOW;
     for attempt in 0..3 {
         let rc = unsafe {
             GetAdaptersAddresses(
@@ -137,10 +140,19 @@ pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
                 &mut buf_len,
             )
         };
+        last_rc = rc;
         if rc != ERROR_BUFFER_OVERFLOW || attempt == 2 {
             break;
         }
         buffer.resize(buf_len as usize, 0);
+    }
+    if last_rc == ERROR_NO_DATA {
+        return Ok(BootNetworkState::default());
+    }
+    if last_rc != NO_ERROR {
+        return Err(AppError::Update(format!(
+            "GetAdaptersAddresses завершился с кодом {last_rc}"
+        )));
     }
 
     let mut wired_adapter_present = false;

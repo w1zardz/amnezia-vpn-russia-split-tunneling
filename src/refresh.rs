@@ -1174,6 +1174,7 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
         .into_iter()
         .map(|(k, mut v)| {
             v.services.sort();
+            v.services.dedup();
             let net = Ipv4Cidr::parse_strict(&k).expect("validated prefix");
             (net, k, v)
         })

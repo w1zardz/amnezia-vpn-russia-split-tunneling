@@ -912,8 +912,13 @@ impl PlatformBackend for MacosBackend {
     fn validate_session_for_mutation(
         &self,
         session: &SessionState,
-        _no_restart: bool,
+        no_restart: bool,
     ) -> Result<()> {
+        if no_restart && (session.gui_running || session.connected) {
+            return Err(AppError::Update(
+                "Указан --no-restart, но AmneziaVPN сейчас запущена или подключена.".to_string(),
+            ));
+        }
         if session.gui_running && !session.connected {
             return Err(AppError::Update(
                 "AmneziaVPN открыта без обнаруженного AmneziaWG-туннеля; обновление отложено до закрытия GUI или подключения AmneziaWG"

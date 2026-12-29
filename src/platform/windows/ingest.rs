@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
     GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry, IF_TYPE_ETHERNET_CSMACD,
@@ -57,6 +57,7 @@ fn find_direct_physical_interface(override_index: u32) -> Result<DirectInterface
     let mut buf_len: u32 = 32_768;
     let mut buffer = vec![0u8; buf_len as usize];
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut last_rc = ERROR_BUFFER_OVERFLOW;
     for attempt in 0..3 {
         let rc = unsafe {
             GetAdaptersAddresses(
@@ -67,10 +68,21 @@ fn find_direct_physical_interface(override_index: u32) -> Result<DirectInterface
                 &mut buf_len,
             )
         };
+        last_rc = rc;
         if rc != ERROR_BUFFER_OVERFLOW || attempt == 2 {
             break;
         }
         buffer.resize(buf_len as usize, 0);
+    }
+    if last_rc == ERROR_NO_DATA {
+        return Err(AppError::Update(
+            "Не найден активный физический IPv4-адаптер (Ethernet/Wi-Fi).".to_string(),
+        ));
+    }
+    if last_rc != NO_ERROR {
+        return Err(AppError::Update(format!(
+            "GetAdaptersAddresses завершился с кодом {last_rc}"
+        )));
     }
 
     let mut physical = Vec::new();

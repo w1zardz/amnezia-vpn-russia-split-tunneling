@@ -325,7 +325,7 @@ fn native_prefix(path: &str) -> Result<String> {
         return Ok(low);
     }
     let chars: Vec<char> = path.chars().collect();
-    if chars.len() < 4 || chars[1] != ':' || chars[2] != '\\' {
+    if chars.len() < 4 || !chars[0].is_ascii_alphabetic() || chars[1] != ':' || chars[2] != '\\' {
         return Err(AppError::Guard(
             "Protected prefixes must use an absolute local drive path".to_string(),
         ));
@@ -953,16 +953,30 @@ pub fn run_guard_probe(adapter: &str) -> Result<()> {
         "PASS: directory-prefix policy blocks contained executable, preserves unrelated sibling path"
     );
 
+    struct ProbeDirCleanup {
+        exe: PathBuf,
+        dir: PathBuf,
+    }
+    impl Drop for ProbeDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.exe);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
     let future_dir =
         PathBuf::from(&dir_str).join(format!("future-version-probe-{}", std::process::id()));
     let future_exe = future_dir.join("renamed-client.exe");
+    let _probe_cleanup = ProbeDirCleanup {
+        exe: future_exe.clone(),
+        dir: future_dir.clone(),
+    };
     fs::create_dir_all(&future_dir)?;
     fs::copy(&exe_path, &future_exe)?;
     let child_status = Command::new(&future_exe)
         .args(["guard", "assert-denied"])
         .status();
-    let _ = fs::remove_file(&future_exe);
-    let _ = fs::remove_dir(&future_dir);
+    drop(_probe_cleanup);
     if !child_status.is_ok_and(|s| s.success()) {
         return Err(AppError::Guard(
             "A newly created executable was not immediately blocked".to_string(),

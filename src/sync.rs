@@ -1147,6 +1147,9 @@ pub fn execute_routing_transaction(
     }
 
     let session = backend.inspect_session(options.server_index)?;
+    if options.no_restart {
+        backend.validate_session_for_mutation(&session, true)?;
+    }
     assert_safe_amnezia_restart(&session, options.allow_vpn_reconnect)?;
     backend.validate_session_for_mutation(&session, options.no_restart)?;
 
@@ -1419,6 +1422,9 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         return Ok(());
     }
 
+    let protected_path = state_dir.join("protected-ips.json");
+    let protected_ips = load_protected_ips(&protected_path)?;
+
     if options.apply_deferred {
         if !deferred_path.is_file() {
             return Ok(());
@@ -1436,33 +1442,80 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 "Некорректный файл deferred-update.json".to_string(),
             ));
         }
-        let mut validated_entries = Vec::with_capacity(deferred.entries.len());
+        let mut deferred_domains = BTreeSet::new();
+        let mut public_cidrs = Vec::with_capacity(deferred.entries.len());
+        let mut has_local_sub = [false; 3];
         for raw_entry in &deferred.entries {
             let trimmed = raw_entry.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.contains('/') {
+            if let Some(pos) = PRIVATE_SUBNET_RANGES.iter().position(|&r| r == trimmed) {
+                has_local_sub[pos] = true;
+            } else if trimmed.contains('/') {
                 let c = Ipv4Cidr::parse_strict(trimmed).map_err(|_| {
                     AppError::Update(format!(
                         "Недопустимая запись в deferred-update.json: {trimmed}"
                     ))
                 })?;
-                validated_entries.push(c.to_string());
+                if c.prefix < MIN_PREFIXLEN || !c.is_global() {
+                    return Err(AppError::Update(format!(
+                        "Недопустимая или непубличная сеть в deferred-update.json: {trimmed}"
+                    )));
+                }
+                public_cidrs.push(c);
             } else if is_strict_ascii_hostname(trimmed) {
-                validated_entries.push(trimmed.to_string());
+                deferred_domains.insert(trimmed.to_string());
             } else {
                 return Err(AppError::Update(format!(
                     "Недопустимая запись в deferred-update.json: {trimmed}"
                 )));
             }
         }
-        if !(MIN_ROUTES..=(MAX_EFFECTIVE_ROUTES_CLIENT + 10)).contains(&validated_entries.len()) {
+        let carved_public = collapse_cidrs(carve_protected_ips(public_cidrs, &protected_ips));
+        for c in &carved_public {
+            for &prot in &protected_ips {
+                if c.contains_addr(prot) {
+                    return Err(AppError::Update(format!(
+                        "Защищённый IP {prot} попал в отложенную сеть {c}"
+                    )));
+                }
+            }
+        }
+        if !(MIN_ROUTES..=MAX_EFFECTIVE_ROUTES_CLIENT).contains(&carved_public.len()) {
             return Err(AppError::Update(format!(
-                "Недопустимое число записей в deferred-update.json: {}",
-                validated_entries.len()
+                "Недопустимое число маршрутов в deferred-update.json: {}",
+                carved_public.len()
             )));
         }
+        let covered_addrs: u64 = carved_public.iter().map(|c| c.num_addresses()).sum();
+        if covered_addrs > MAX_ADDRESSES {
+            return Err(AppError::Update(format!(
+                "Отложенный список покрывает слишком много IPv4-адресов: {covered_addrs}"
+            )));
+        }
+        let max_deferred_entries = if backend.uses_domain_compaction() {
+            MAX_EFFECTIVE_ROUTES_CLIENT
+        } else {
+            MAX_ENTRIES
+        };
+        let eff_routes = deferred_domains.len() + carved_public.len();
+        if !(MIN_ROUTES..=max_deferred_entries).contains(&eff_routes) {
+            return Err(AppError::Update(format!(
+                "Недопустимое число публичных записей в deferred-update.json: {eff_routes}"
+            )));
+        }
+        let local_subs: Vec<String> = PRIVATE_SUBNET_RANGES
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| has_local_sub[i])
+            .map(|(_, &r)| r.to_string())
+            .collect();
+        let mut validated_entries =
+            Vec::with_capacity(deferred_domains.len() + carved_public.len() + local_subs.len());
+        validated_entries.extend(deferred_domains);
+        validated_entries.extend(carved_public.iter().map(ToString::to_string));
+        validated_entries.extend(local_subs.iter().cloned());
 
         let (changed, manual_count) = execute_routing_transaction(
             backend,
@@ -1471,12 +1524,6 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
             &BTreeMap::new(),
             options,
         )?;
-        let local_subs: Vec<String> = validated_entries
-            .iter()
-            .filter(|e| PRIVATE_SUBNET_RANGES.contains(&e.as_str()))
-            .cloned()
-            .collect();
-        let eff_routes = validated_entries.len().saturating_sub(local_subs.len());
 
         let mut status = IndexMap::new();
         status.insert("changed", serde_json::json!(changed));
@@ -1500,9 +1547,6 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     }
 
     backend.warn_broken_ipv6();
-
-    let protected_path = state_dir.join("protected-ips.json");
-    let protected_ips = load_protected_ips(&protected_path)?;
 
     let source = options
         .source
