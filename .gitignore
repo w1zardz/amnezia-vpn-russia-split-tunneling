@@ -4,4 +4,5 @@ __pycache__/
 *.log
 config/protected-ips.json
 .idea/
+.codegraph/
 /Изображение Codex *.png

@@ -27,7 +27,7 @@ TEXT_SUFFIXES = {
     ".yaml",
     ".template",
 }
-SKIP_DIRS = {".git"}
+SKIP_DIRS = {".git", ".codegraph"}
 # Проверенные медиа для README: публикуются только с этим содержимым.
 REVIEWED_BINARY_FILES = {
     "docs/media/split-tunneling-demo.gif": "b91e0241a05312a765a6fd7c7f9c5675122d83ed410d646276f46f478dc08f5b",
