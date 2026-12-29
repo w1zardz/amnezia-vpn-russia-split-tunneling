@@ -13,11 +13,11 @@
 Т-Банк, ВТБ, Ozon, Wildberries, Avito, Яндекс, VK Видео, Кинопоиск, РЖД и сотни
 других сервисов России открываются напрямую, а весь остальной трафик идёт через VPN.
 
-- 🔄 **Установка скриптом на Windows и macOS**: сохраняет ваши ручные записи и проверяет список раз в неделю; работающий VPN автоматически не отключает.
+- 🔄 **Нативное автообновление на Windows, macOS и Linux**: единый быстрый Rust-клиент `amnezia-route-sync` без Python и Xcode CLT сохраняет ваши ручные записи и проверяет список раз в неделю; работающий VPN автоматически не отключает.
 - 📱 **Ручной импорт для Android, iPhone, iPad и Linux** — отдельная инструкция ниже.
 - 🗓️ **Обновляется каждый день**: только ручной каталог и проверенные сети его
   сервисов. Внешние списки автоматически в релиз не добавляются. Лимит —
-  1000 публичных маршрутов после объединения сетей и снимка DNS.
+  1450 публичных маршрутов после объединения сетей и снимка DNS.
 - 🧰 **Файлы для Xray, Happ и WireGuard**: домены построчно, CIDR, готовая строка `AllowedIPs`.
 
 <a id="быстрый-старт"></a>
@@ -32,6 +32,7 @@ AmneziaVPN должно быть уже настроено. **Для своег�
 |---|---|---|
 | 🪟 **Windows 10/11** | [**install-windows.bat**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-windows.bat) | Двойной щелчок → «Да» в запросе прав администратора |
 | 🍏 **macOS 14+** | [**install-macos.zip**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-macos.zip) | Распаковать → правой кнопкой по `install-macos.command` → «Открыть» |
+| 🐧 **Linux** (`x86_64` / `aarch64`) | [**install-linux.sh**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-linux.sh) | `curl -fsSL https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-linux.sh \| sh` |
 
 Дождитесь завершения установки. Скрипт скачает актуальный список, добавит его
 в исключения AmneziaVPN и настроит проверку раз в неделю: **воскресенье,
@@ -128,20 +129,20 @@ AmneziaVPN со своим сервером. Подробнее — [Совме�
    приложению вносить изменения».
 3. Дождитесь надписи «Готово» и нажмите любую клавишу.
 
-Установщик сам запросит права администратора, скачает свежую версию проекта
-с GitHub и поставит автообновление. Если Windows покажет «Система Windows
-защитила ваш компьютер», нажмите **«Подробнее» → «Выполнить в любом случае»**:
-так Windows реагирует на любой скачанный `.bat`, код установщика открыт —
-[`windows/install.bat`](../windows/install.bat).
+Установщик сам запросит права администратора, скачает нативный клиент
+`amnezia-route-sync-windows-x86_64.exe` с GitHub Releases, проверит его `SHA-256` и поставит
+автообновление. Если Windows покажет «Система Windows защитила ваш компьютер», нажмите
+**«Подробнее» → «Выполнить в любом случае»**: так SmartScreen реагирует на скачанный `.bat`,
+исходник генератора открыт в [`src/bootstrap.rs`](../src/bootstrap.rs).
 
 <details>
-<summary>Установка вручную через PowerShell</summary>
+<summary>Установка напрямую через бинарник или из исходников Rust</summary>
 
-Скачайте [проект ZIP-архивом](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/archive/refs/heads/master.zip),
-распакуйте, откройте **PowerShell от имени администратора** в папке проекта и выполните:
+Скачайте `amnezia-route-sync-windows-x86_64.exe` из [Releases](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest)
+(либо соберите `cargo build --release`), откройте терминал **от имени администратора** и выполните:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
+.\amnezia-route-sync-windows-x86_64.exe install
 ```
 
 </details>
@@ -151,33 +152,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
 1. Скачайте **[install-macos.zip](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-macos.zip)**
    и дважды щёлкните по архиву — рядом появится файл `install-macos.command`.
 2. Щёлкните по нему **правой кнопкой → «Открыть»** и подтвердите «Открыть» в окне
-   macOS. Обычный двойной клик сработает только со второго раза: Gatekeeper
-   блокирует любой скачанный скрипт без подписи, код установщика открыт —
-   [`macos/install-macos.command`](../macos/install-macos.command).
-3. Дождитесь в Терминале надписи «Готово».
+   macOS. Gatekeeper проверяет скачанные скрипты без подписи; исходник генератора открыт —
+   [`src/bootstrap.rs`](../src/bootstrap.rs).
+3. Дождитесь в Терминале завершения установки.
 
-Установщик сам скачает свежую версию проекта с GitHub и поставит автообновление.
-Если на Mac ещё нет инструментов разработчика Apple (Command Line Tools), он
-откроет окно установки и дождётся её конца — это несколько минут и пара гигабайт
-загрузки, они нужны для сборки хелпера. Права администратора не запрашиваются:
-агент ставится в домашнюю папку.
+Установщик скачает универсальный нативный бинарник `amnezia-route-sync-macos-universal`
+(`arm64` + `x86_64`), сверит его `SHA-256` и поставит LaunchAgent. **Инструменты
+разработчика Apple (Xcode Command Line Tools) и Python больше не требуются**: клиент
+напрямую обращается к системному `CoreFoundation.framework`. Права администратора не
+запрашиваются: агент ставится в домашнюю папку.
 
-Если macOS всё же не пускает файл (Sequoia и новее), то же самое делает одна
-команда в **Терминале**:
+Если macOS Sequoia+ блокирует `.command` из загрузок, выполните одну команду в **Терминале**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/w1zardz/amnezia-vpn-russia-split-tunneling/master/macos/install-macos.command | bash
+curl -fsSL https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-route-sync-macos-universal -o /tmp/amnezia-route-sync && chmod +x /tmp/amnezia-route-sync && /tmp/amnezia-route-sync install
 ```
 
 <details>
-<summary>Установка вручную из исходников</summary>
-
-Скачайте [проект ZIP-архивом](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/archive/refs/heads/master.zip)
-и распакуйте. Откройте **Терминал**, перейдите в распакованную папку проекта и выполните:
+<summary>Сборка и установка из исходников Rust</summary>
 
 ```bash
-xcode-select --install   # если Command Line Tools ещё не стоят
-bash macos/install.sh
+cargo build --release
+./target/release/amnezia-route-sync install
 ```
 
 </details>
@@ -202,7 +198,7 @@ bash macos/install.sh
 3. Дождитесь надписи «Готово» и нажмите любую клавишу.
 
 Права администратора нужны, потому что задача автообновления зарегистрирована
-с наивысшими правами. Код — [`windows/uninstall.bat`](../windows/uninstall.bat).
+с наивысшими правами (`"%LOCALAPPDATA%\AmneziaRouteSync\amnezia-route-sync.exe" uninstall`).
 
 <details>
 <summary>Без скачивания — через Планировщик заданий</summary>
@@ -215,12 +211,16 @@ bash macos/install.sh
 
 </details>
 
-#### 🍏 macOS
+#### 🍏 macOS и 🐧 Linux
 
 В **Терминале**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/w1zardz/amnezia-vpn-russia-split-tunneling/master/macos/uninstall.sh | bash
+# macOS:
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" uninstall
+
+# Linux:
+"${HOME}/.local/bin/amnezia-route-sync" uninstall
 ```
 
 <a id="ручной-импорт-json"></a>
@@ -355,8 +355,8 @@ AmneziaVPN при импорте JSON домены **не резолвит** —
 строят маршруты только из полей `ips`/`ip` записи
 ([импорт](https://github.com/amnezia-vpn/amnezia-client/blob/dev/client/core/controllers/ipSplitTunnelingController.cpp),
 [подготовка маршрутов](https://github.com/amnezia-vpn/amnezia-client/blob/dev/client/vpnConnection.cpp)).
-Поэтому каждая сборка резолвит домены ([`tools/resolve_domains.py`](../tools/resolve_domains.py),
-DNS-over-HTTPS + Яндекс DNS) и автоматически записывает в JSON российские адреса
+Поэтому каждая сборка резолвит домены (`amnezia-route-sync resolve-domains`,
+RFC 1035 UDP + Yandex DoT + DoH с российскими ECS-подсетями) и автоматически записывает в JSON российские адреса
 не из глобальных CDN. Явно проверенные /32 сервисов сохраняются отдельно, включая
 подтверждённые адреса Grand за CDN. Windows-updater дополнительно обновляет IP через системный DNS
 при еженедельной проверке: адреса в вручную импортированном файле со временем устаревают.
@@ -387,7 +387,7 @@ resolve и build. Обычный запуск этих команд и GitHub Ac
 Проверка страны по IP→ASN не гарантирует физическое расположение сервера:
 регистрация владельца и геолокация могут расходиться.
 
-[`tools/import_external.py`](../tools/import_external.py) берёт чужие
+[`src/external.rs`](../src/external.rs) (`amnezia-route-sync import-external`) берёт чужие
 данные только как кандидатов и проверяет каждую сеть по таблице IP→ASN
 ([iptoasn.com](https://iptoasn.com/), один файл, без ключей и лимитов):
 
@@ -405,7 +405,7 @@ resolve и build. Обычный запуск этих команд и GitHub Ac
 - фрагменты расширяются до CIDR внутри проверенного диапазона IP→ASN,
   максимум до `/16`; исходная сеть при этом никогда не сужается. Таблица IP→ASN
   может объединять несколько BGP-анонсов, поэтому это не всегда один реальный
-  анонс. Анонсируемые префиксы отдельно запрашивает `refresh_prefixes.py`.
+  анонс. Анонсируемые префиксы отдельно запрашивает `amnezia-route-sync refresh-prefixes`.
 
 Новые **поддомены уже проверенных сервисов** добавляются в полный список
 при экспериментальной сборке. Для каждого сохранены родитель из ручного каталога и источники;
@@ -439,7 +439,7 @@ Amnezia) резолвятся и попадают в полный список, 
 проверки — в [`data/external.json`](../data/external.json). Прогнать вручную:
 
 ```bash
-python3 tools/import_external.py --dry-run
+cargo run --release -- import-external --dry-run
 ```
 
 </details>
@@ -448,15 +448,15 @@ python3 tools/import_external.py --dry-run
 
 ### Windows — полностью автоматически
 
-Требования: Windows 10/11, AmneziaVPN 5.x, PowerShell 5.1 (встроенный) или 7.x.
+Требования: Windows 10/11 и AmneziaVPN 5.x (нативный бинарник `amnezia-route-sync.exe` не требует установки Python или сторонних модулей).
 Подключение — Premium с активной подпиской или свой сервер с раздельным
-туннелированием по IP; updater не добавляет эту возможность в Amnezia Free.
+туннелированием по IP; клиент не добавляет эту возможность в Amnezia Free.
 Формат настроек и поведение AmneziaWG сверены с AmneziaVPN **5.0.1.5**.
 Установщик запускается **от имени администратора** — иначе задача не сможет
 перезапускать службу `AmneziaVPN-service`.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
+amnezia-route-sync install
 ```
 
 Installer прогоняет self-test и dry-run, копирует updater в
@@ -548,16 +548,16 @@ updater остановится до изменения настроек: ста�
 Лёгкий список вместо полного, свой источник, проверка без записи:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1 -Lite
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\update-amnezia-routes.ps1 -Source .\dist\amnezia-ru-direct.json
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\update-amnezia-routes.ps1 -DryRun
+amnezia-route-sync install --lite
+amnezia-route-sync sync --source .\dist\amnezia-ru-direct.json
+amnezia-route-sync sync --dry-run
 ```
 
 Проверка состояния и удаление:
 
 ```powershell
-Get-Content "$env:LOCALAPPDATA\AmneziaRouteSync\status.json"
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\uninstall.ps1
+amnezia-route-sync status
+amnezia-route-sync uninstall
 ```
 
 После установки в один клик папки проекта на диске нет — отключайте через
@@ -582,7 +582,7 @@ Hyper-V под перехватом Amnezia с тысячами повторны
 
 Это означает, что **приватные адреса тоже исключаются из Amnezia**. Если через
 Amnezia нужен доступ к частной сети VPN-сервера, установите с
-`windows\install.ps1 -NoLocalSubnets` и задайте нужные LAN-исключения вручную.
+`amnezia-route-sync install --no-local-subnets` и задайте нужные LAN-исключения вручную.
 Настройки killswitch не меняются. При включённом killswitch обновлятор не закрывает
 работающую Amnezia автоматически; применение изменённого списка откладывается
 ([подробнее](windows-killswitch.md)). Пока VPN подключён, публичный трафик вне списка продолжает идти
@@ -614,24 +614,23 @@ Amnezia нужен доступ к частной сети VPN-сервера, �
 cd "$env:USERPROFILE\amnezia-vpn-russia-split-tunneling"; git pull
 ```
 
-Переустановить updater — обязательный шаг после `git pull`: задача запускает
-копию из `%LOCALAPPDATA%`, а не файл из репозитория, и без этого шага правки
-кода не подхватятся:
+Собрать и переустановить нативный клиент после `git pull`:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File windows\install.ps1
+cargo build --release
+.\target\release\amnezia-route-sync.exe install
 ```
 
-Применить список:
+Применить список вручную:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AmneziaRouteSync\update-amnezia-routes.ps1"
+& "$env:LOCALAPPDATA\AmneziaRouteSync\amnezia-route-sync.exe" sync
 ```
 
 Проверить, что применилось:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\AmneziaRouteSync\update-amnezia-routes.ps1" -Status
+& "$env:LOCALAPPDATA\AmneziaRouteSync\amnezia-route-sync.exe" status
 ```
 
 Что должно быть в выводе `-Status`:
@@ -682,22 +681,21 @@ Amnezia; при обычном обновлении он не нужен.
 Здесь автоматизация работает нормально: AmneziaVPN на macOS перечитывает
 настройки при старте, перезагрузка не нужна.
 
-Требования: macOS 14+, AmneziaVPN 5.x в `/Applications`, системный Python 3,
-Xcode Command Line Tools, подключение Premium или свой сервер с раздельным
-туннелированием по IP. В Amnezia Free этот способ не включает IP-исключения.
+Требования: macOS 14+, AmneziaVPN 5.x в `/Applications`, подключение Premium или свой
+сервер с раздельным туннелированием по IP (Python и Xcode Command Line Tools не нужны).
+В Amnezia Free этот способ не включает IP-исключения.
 
 ```bash
-xcode-select --install   # если Command Line Tools ещё не стоят
-bash macos/install.sh
+./amnezia-route-sync-macos-universal install
 ```
 
 Без Терминала то же самое делает
 [`install-macos.zip`](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-macos.zip):
-внутри `install-macos.command`, он сам ставит Command Line Tools, скачивает
-проект и запускает `macos/install.sh` — см. [быстрый старт](#-macos--в-один-клик).
+внутри `install-macos.command`, он сам скачивает проверенный универсальный бинарник
+и запускает `install` — см. [быстрый старт](#-macos--в-один-клик).
 
-Что делает installer: собирает Swift-helper, прогоняет dry-run и только после
-успешной проверки ставит пользовательский LaunchAgent
+Что делает installer: проверяет `self-test` и `dry-run`, копирует нативный бинарник в
+`~/Library/Application Support/AmneziaRouteSync/amnezia-route-sync` и ставит пользовательский LaunchAgent
 `io.github.amnezia-route-sync` — проверка **раз в неделю, воскресенье 12:00
 по местному времени**. При входе обновление не запускается; восстановление
 незавершённой транзакции остаётся отдельным механизмом. Updater скачивает
@@ -715,49 +713,28 @@ bash macos/install.sh
 Незавершённая транзакция журналируется и откатывается при
 следующем запуске. `Servers.*`, конфиги и ключи не трогаются.
 
-Для LaunchAgent установщик выбирает проверенный запуском Apple Python 3.9+:
-сначала напрямую из Command Line Tools, затем `/usr/bin/python3`. Это позволяет
-агенту работать, даже если системный запуск Python сломался после обновления Xcode.
+Настройки Amnezia меняет сам нативный бинарник через системный `CoreFoundation.framework`
+(`CFPreferencesSetAppValue` / `CFPreferencesSynchronize`), без промежуточных скриптов и без
+компиляции Swift на машине пользователя.
 
-По умолчанию агент берёт `amnezia-ru-direct-ip.json` — только сети. Наш macOS-updater
-не заполняет IPv4 доменных записей, поэтому из любого другого источника
-(`--lite`, `--source`) имена отбрасываются ещё до записи: в `Conf.ExceptSites`
-попадают одни CIDR. Это политика updater, а не утверждение, что любая версия
-Amnezia на macOS игнорирует домены. Флаг `--with-domains` сохраняет имена,
-но сам по себе не добавляет для них DNS-обновление или готовые маршруты.
-
-**Боевой запуск идёт из установленной копии, а не из репозитория.** Настройки
-Amnezia меняет не сам Python-скрипт, а маленький Swift-хелпер
-`set-amnezia-routes`: он компилируется при установке и кладётся рядом со
-скриптом в `~/Library/Application Support/AmneziaRouteSync/`. В репозитории
-лежат только исходники, поэтому запуск оттуда обрывается на
-`ОШИБКА: не найден исполняемый helper`. Из репозитория работает `--dry-run`:
-он ничего не пишет и хелпер ему не нужен.
-
-Проверить список без единой записи в настройки — можно откуда угодно:
+Проверить список без единой записи в настройки:
 
 ```bash
-python3 macos/update_amnezia_routes.py --dry-run
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --dry-run
 ```
 
-Применить, лёгкий список вместо полного, свой источник:
+Применить лёгкий список вместо полного или свой источник:
 
 ```bash
-python3 "${HOME}/Library/Application Support/AmneziaRouteSync/update_amnezia_routes.py" --lite
-```
-
-```bash
-python3 "${HOME}/Library/Application Support/AmneziaRouteSync/update_amnezia_routes.py" --source ./dist/amnezia-ru-direct.json
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --lite
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --source ./dist/amnezia-ru-direct.json
 ```
 
 Проверка состояния:
 
 ```bash
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" status
 launchctl print "gui/${UID}/io.github.amnezia-route-sync"
-```
-
-```bash
-cat "${HOME}/Library/Application Support/AmneziaRouteSync/status.json"
 ```
 
 Ручные записи, добавленные в Amnezia самостоятельно, сохраняются — скрипт
@@ -775,51 +752,23 @@ cat "${HOME}/Library/Application Support/AmneziaRouteSync/status.json"
 переживёт обновление. Снести всё и оставить только наш список:
 
 ```bash
-python3 "${HOME}/Library/Application Support/AmneziaRouteSync/update_amnezia_routes.py" --replace-all
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --replace-all
 ```
 
 <details>
 <summary><b>🔁 Как обновиться до свежей сборки вручную (macOS)</b></summary>
 
-Агент проверяет список раз в неделю. При работающей Amnezia применение
-откладывается. Ниже — что ввести для проверки сейчас или после
-`git pull`. Права администратора не нужны: агент работает от вашего пользователя.
-
-Забрать свежую сборку и код:
-
 ```bash
 cd ~/amnezia-vpn-russia-split-tunneling && git pull
-```
-
-Переустановить — обязательный шаг после `git pull`: агент запускает копию из
-`~/Library/Application Support/AmneziaRouteSync/`, а не файл из репозитория, и
-заодно пересобирается Swift-хелпер:
-
-```bash
-bash macos/install.sh
-```
-
-Применить список:
-
-```bash
-python3 "${HOME}/Library/Application Support/AmneziaRouteSync/update_amnezia_routes.py"
-```
-
-Проверить, что применилось:
-
-```bash
-python3 -c "import json,pathlib;d=json.loads((pathlib.Path.home()/'Library/Application Support/AmneziaRouteSync/status.json').read_text());print(d['entry_count'],'записей,',d['cidr_count'],'сетей,',d['domain_count'],'доменов')"
+cargo build --release
+./target/release/amnezia-route-sync install
+./target/release/amnezia-route-sync status
 ```
 
 Числа сверяйте с текущим [`dist/manifest.json`](../dist/manifest.json): по умолчанию
-агент ставит IP-список, его размер — поле `ip_entries`; ручные записи добавляются
-сверху. Убедиться, что маршрутизация
-живая: при включённом VPN откройте [yandex.ru/internet](https://yandex.ru/internet) —
-там должен быть ваш домашний российский IP, а на зарубежном сайте вроде
-`myip.com` — адрес VPN-сервера.
-
-`AmneziaVPN уже содержит актуальные записи` вместо `AmneziaVPN обновлена` — не
-ошибка: агент успел применить список сам.
+агент ставит IP-список (`ip_entries`); ручные записи добавляются сверху. Убедиться, что
+маршрутизация живая: при включённом VPN откройте [yandex.ru/internet](https://yandex.ru/internet) —
+там должен быть ваш домашний российский IP.
 
 </details>
 
@@ -850,10 +799,8 @@ Updater сам сетевые настройки Mac не меняет.
 импортированные маршруты не удаляет.
 
 ```bash
-bash macos/uninstall.sh
+"${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" uninstall
 ```
-
-Без папки проекта — [командой из Терминала](#отключение-автообновления).
 
 ### 📱 iPhone, iPad и Android
 
@@ -887,9 +834,19 @@ bash macos/uninstall.sh
 
 ### 🐧 Linux
 
-Для Premium или своего сервера — ручной импорт IP-списка через интерфейс Amnezia.
-Ограничение Amnezia Free действует и здесь. Либо возьмите `ru-direct-ipv4.txt` и
-`ru-direct-domains.txt` и скормите их своему роутингу напрямую.
+На Linux доступен тот же нативный клиент `amnezia-route-sync` (статические `musl`-сборки
+для `x86_64` и `aarch64`): он обновляет секцию `[Conf]` в `~/.config/AmneziaVPN.ORG/AmneziaVPN.conf`
+в родном формате Qt `@Variant(...)`, не затрагивая секцию `[Servers]`, и регистрирует
+пользовательский таймер `systemd --user` (`~/.config/systemd/user/amnezia-route-sync.timer`,
+воскресенье 12:00):
+
+```bash
+curl -fsSL https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-linux.sh | sh
+~/.local/bin/amnezia-route-sync status
+```
+
+Либо используйте ручной импорт `amnezia-ru-direct-ip.json` в GUI AmneziaVPN, или текстовые списки
+`ru-direct-ipv4.txt` и `ru-direct-domains.txt` для своего роутинга (`nftables`, `ipset`, `dnsmasq`).
 
 ### 🔧 Клиент не умеет split tunneling — правим AllowedIPs
 
@@ -1120,8 +1077,8 @@ Disable-NetAdapterBinding -Name "Wi-Fi" -ComponentID ms_tcpip6
   таймаутом. Отклоняется всё, что шире `/12`, а также аномальный рост или
   обвал числа записей.
 - macOS-часть работает от пользователя: user LaunchAgent, никакого root.
-- `python3 tools/privacy_scan.py` проверяет, что в репозиторий не просочились
-  приватные файлы и байткод.
+- `amnezia-route-sync privacy-scan` проверяет, что в репозиторий не просочились
+  приватные файлы, пути пользователей, UUID и секреты.
 
 Импорт — это намеренный split tunnel: сайты из списка видят ваш реальный IP.
 Не добавляйте туда сервисы, которые должны оставаться внутри VPN.
@@ -1148,32 +1105,33 @@ Disable-NetAdapterBinding -Name "Wi-Fi" -ComponentID ms_tcpip6
 только в полный. После правки:
 
 ```bash
-python3 tools/catalog.py           # валидация каталога
-python3 tools/refresh_prefixes.py  # сети выбранных сервисов, с проверкой страны и владельца
-python3 tools/resolve_domains.py   # проверенные IP только доменов каталога
-python3 tools/build_ru_direct.py   # пересобрать dist/
+cargo run --release -- catalog           # валидация каталога
+cargo run --release -- refresh-prefixes  # сети выбранных сервисов, с проверкой страны и владельца
+cargo run --release -- resolve-domains   # проверенные IP только доменов каталога
+cargo run --release -- build             # пересобрать dist/
+cargo run --release -- verify-dist       # проверить побайтовое совпадение и SHA-256
 ```
 
-Внешний слой по умолчанию отключён во всех трёх командах. `--no-external`
-сохранён для совместимости; `--with-external` включает отдельный экспериментальный
-прогон. Он не используется в workflow выпуска.
+Внешний слой по умолчанию отключён во всех трёх командах. `--with-external` включает
+отдельный экспериментальный прогон (не используется в workflow выпуска).
 
 Личный сборочный прогон с приватными сервисами, которые не должны попасть в
 публичный репозиторий:
 
 ```bash
-python3 tools/build_ru_direct.py --personal ~/private-services.json --output-dir ~/Downloads/ru-direct
+cargo run --release -- build --personal ~/private-services.json --output-dir ~/Downloads/ru-direct
 ```
 
 <details>
 <summary><b>🧪 Разработка: проверки перед коммитом</b></summary>
 
 ```bash
-python3 tools/privacy_scan.py
-python3 tools/catalog.py
-python3 tools/build_ru_direct.py --dry-run
-python3 -m py_compile macos/update_amnezia_routes.py tools/*.py
-bash -n macos/install.sh macos/uninstall.sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo run --release -- privacy-scan
+cargo run --release -- catalog
+cargo run --release -- verify-dist
 ```
 
 </details>

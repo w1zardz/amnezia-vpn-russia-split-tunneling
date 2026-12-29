@@ -1,0 +1,65 @@
+[package]
+name = "amnezia-route-sync"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Cross-platform RU Direct split-tunneling list builder, auto-updater, and WFP guard for AmneziaVPN (Windows, macOS, Linux)"
+license = "MIT"
+repository = "https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling"
+
+[[bin]]
+name = "amnezia-route-sync"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+getrandom = "0.2"
+idna = "1.0"
+indexmap = { version = "2.7", features = ["serde"] }
+plist = "1.7"
+regex = "1.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+tempfile = "3.14"
+thiserror = "2.0"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

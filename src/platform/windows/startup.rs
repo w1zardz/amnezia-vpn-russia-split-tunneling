@@ -1,0 +1,597 @@
+use std::fs;
+use std::net::Ipv4Addr;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry,
+    IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+    MIB_IPINTERFACE_ROW,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+};
+
+use crate::error::{AppError, Result};
+use crate::platform::common::wired_beats_competitors;
+use crate::platform::windows::{
+    WindowsBackend, current_user_name_and_sid, delete_scheduled_task, ensure_elevated,
+    find_amnezia_exe, is_amnezia_gui_running_in_current_session, is_service_running,
+    register_scheduled_task_xml, run_install, to_wide,
+};
+use crate::sync::{SyncOptions, run_sync};
+
+const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootNetworkState {
+    pub any_physical_ready: bool,
+    pub wired_adapter_present: bool,
+    pub wired_ready: bool,
+    pub wifi_ready: bool,
+    pub mobile_conflict: bool,
+    pub wifi_conflict: bool,
+    pub priority_conflict: bool,
+    pub wired_indices: Vec<u32>,
+    pub wifi_indices: Vec<u32>,
+    pub mobile_indices: Vec<u32>,
+}
+
+unsafe fn wide_ptr_to_string(ptr_w: *const u16) -> String {
+    if ptr_w.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr_w.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr_w, len) };
+    String::from_utf16_lossy(slice)
+}
+
+fn is_virtual_or_tunnel_adapter(if_type: u32, desc: &str) -> bool {
+    if matches!(
+        if_type,
+        IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL
+    ) {
+        return true;
+    }
+    let low = desc.to_ascii_lowercase();
+    [
+        "wireguard",
+        "amnezia",
+        "wintun",
+        "hyper-v",
+        "vethernet",
+        "virtual",
+        "vmware",
+        "virtualbox",
+        "bluetooth",
+        "wan miniport",
+        "tap-windows",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn is_mobile_adapter(desc: &str, gateway: &str) -> bool {
+    if gateway == "172.20.10.1" {
+        return true;
+    }
+    let low = desc.to_ascii_lowercase();
+    [
+        "apple mobile device",
+        "iphone",
+        "ipad",
+        "remote ndis",
+        "rndis",
+        "usb ncm",
+        "cdc ncm",
+        "cdc ecm",
+        "tether",
+        "mobile ethernet",
+        "wwan",
+        "mobile broadband",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+fn is_wireless_adapter(if_type: u32, desc: &str) -> bool {
+    if if_type == IF_TYPE_IEEE80211 {
+        return true;
+    }
+    let low = desc.to_ascii_lowercase();
+    low.contains("wi-fi")
+        || low.contains("wifi")
+        || low.contains("wireless")
+        || low.contains("802.11")
+}
+
+pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
+    let mut buf_len: u32 = 32_768;
+    let mut buffer = vec![0u8; buf_len as usize];
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    for attempt in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                ptr::null(),
+                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_len,
+            )
+        };
+        if rc != ERROR_BUFFER_OVERFLOW || attempt == 2 {
+            break;
+        }
+        buffer.resize(buf_len as usize, 0);
+    }
+
+    let mut wired_adapter_present = false;
+    let mut wired_ready = false;
+    let mut wifi_ready = false;
+    let mut any_physical_ready = false;
+    let mut wired_indices = Vec::new();
+    let mut wifi_indices = Vec::new();
+    let mut mobile_indices = Vec::new();
+
+    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        let friendly = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
+        let description = unsafe { wide_ptr_to_string(adapter.Description) };
+        let combined = format!("{friendly} {description}");
+
+        if !is_virtual_or_tunnel_adapter(adapter.IfType, &combined) {
+            let mobile_by_desc = is_mobile_adapter(&combined, "");
+            let wireless = is_wireless_adapter(adapter.IfType, &combined);
+            if !mobile_by_desc && !wireless && adapter.IfType == IF_TYPE_ETHERNET_CSMACD {
+                wired_adapter_present = true;
+            }
+
+            if adapter.OperStatus == IfOperStatusUp {
+                let mut gateway_ip: Option<Ipv4Addr> = None;
+                let mut gw = adapter.FirstGatewayAddress;
+                while !gw.is_null() {
+                    let gw_ref = unsafe { &*gw };
+                    if !gw_ref.Address.lpSockaddr.is_null() {
+                        let sa = unsafe { &*gw_ref.Address.lpSockaddr };
+                        if sa.sa_family == AF_INET {
+                            let sin =
+                                unsafe { &*(gw_ref.Address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                            let ip =
+                                Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
+                            if !ip.is_unspecified() {
+                                gateway_ip = Some(ip);
+                                break;
+                            }
+                        }
+                    }
+                    gw = gw_ref.Next;
+                }
+
+                let mut has_valid_unicast = false;
+                let mut uni = adapter.FirstUnicastAddress;
+                while !uni.is_null() {
+                    let uni_ref = unsafe { &*uni };
+                    if !uni_ref.Address.lpSockaddr.is_null() {
+                        let sa = unsafe { &*uni_ref.Address.lpSockaddr };
+                        if sa.sa_family == AF_INET {
+                            let sin =
+                                unsafe { &*(uni_ref.Address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                            let ip =
+                                Ipv4Addr::from(u32::from_be(unsafe { sin.sin_addr.S_un.S_addr }));
+                            let oct = ip.octets();
+                            if oct[0] != 127 && oct[0] != 0 && !(oct[0] == 169 && oct[1] == 254) {
+                                has_valid_unicast = true;
+                                break;
+                            }
+                        }
+                    }
+                    uni = uni_ref.Next;
+                }
+
+                if let (Some(gw_v4), true) = (gateway_ip, has_valid_unicast) {
+                    any_physical_ready = true;
+                    let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+                    let gw_str = gw_v4.to_string();
+                    if is_mobile_adapter(&combined, &gw_str) {
+                        if if_index > 0 && !mobile_indices.contains(&if_index) {
+                            mobile_indices.push(if_index);
+                        }
+                    } else if wireless {
+                        wifi_ready = true;
+                        if if_index > 0 && !wifi_indices.contains(&if_index) {
+                            wifi_indices.push(if_index);
+                        }
+                    } else {
+                        wired_ready = true;
+                        wired_adapter_present = true;
+                        if if_index > 0 && !wired_indices.contains(&if_index) {
+                            wired_indices.push(if_index);
+                        }
+                    }
+                }
+            }
+        }
+        cur = adapter.Next;
+    }
+
+    let mobile_conflict = wired_ready && !mobile_indices.is_empty();
+    let wifi_conflict = wired_ready && !wifi_indices.is_empty();
+    let priority_conflict = mobile_conflict || wifi_conflict;
+
+    Ok(BootNetworkState {
+        any_physical_ready,
+        wired_adapter_present,
+        wired_ready,
+        wifi_ready,
+        mobile_conflict,
+        wifi_conflict,
+        priority_conflict,
+        wired_indices,
+        wifi_indices,
+        mobile_indices,
+    })
+}
+
+pub fn ipv4_default_total_metric(interface_index: u32) -> Option<u32> {
+    if interface_index == 0 {
+        return None;
+    }
+    let mut ip_row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    ip_row.Family = AF_INET;
+    ip_row.InterfaceIndex = interface_index;
+    if unsafe { GetIpInterfaceEntry(&mut ip_row) } != NO_ERROR {
+        return None;
+    }
+
+    let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET, &mut table_ptr) } != NO_ERROR || table_ptr.is_null() {
+        return None;
+    }
+    let mut min_route_metric: Option<u32> = None;
+    unsafe {
+        let table = &*table_ptr;
+        let rows = std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
+        for r in rows {
+            if r.InterfaceIndex == interface_index
+                && r.DestinationPrefix.PrefixLength == 0
+                && r.DestinationPrefix.Prefix.si_family == AF_INET
+            {
+                min_route_metric = Some(match min_route_metric {
+                    Some(cur) => cur.min(r.Metric),
+                    None => r.Metric,
+                });
+            }
+        }
+        FreeMibTable(table_ptr.cast());
+    }
+
+    min_route_metric.map(|rm| ip_row.Metric.saturating_add(rm))
+}
+
+pub fn run_fast_startup(
+    amnezia_exe_override: Option<&Path>,
+    state_dir_override: Option<&Path>,
+    max_wait_seconds: u64,
+    wired_grace_seconds: u64,
+    dry_run: bool,
+) -> Result<()> {
+    if is_amnezia_gui_running_in_current_session() {
+        if dry_run {
+            println!("AmneziaVPN is already running in this session.");
+        }
+        return Ok(());
+    }
+
+    let exe_path = match amnezia_exe_override {
+        Some(p) => p.to_path_buf(),
+        None => find_amnezia_exe()?,
+    };
+    if !exe_path.is_file() {
+        return Err(AppError::Update(format!(
+            "AmneziaVPN executable not found: {}",
+            exe_path.display()
+        )));
+    }
+
+    let backend = WindowsBackend::new();
+    let state_dir = state_dir_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::sync::PlatformBackend::default_state_dir(&backend));
+
+    let started_at = Instant::now();
+    let deadline = started_at + Duration::from_secs(max_wait_seconds);
+    let wired_grace = started_at + Duration::from_secs(wired_grace_seconds.min(max_wait_seconds));
+
+    let mut net_state;
+    loop {
+        let daemon_ok = is_service_running("AmneziaVPN-service");
+        net_state = inspect_boot_network_state()?;
+        if daemon_ok && net_state.wired_ready {
+            break;
+        }
+        if daemon_ok
+            && net_state.any_physical_ready
+            && (!net_state.wired_adapter_present || Instant::now() >= wired_grace)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    if net_state.priority_conflict && !net_state.wired_indices.is_empty() {
+        let mut competitors = net_state.wifi_indices.clone();
+        competitors.extend_from_slice(&net_state.mobile_indices);
+        let conflict_deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < conflict_deadline {
+            let wired_metrics: Vec<u32> = net_state
+                .wired_indices
+                .iter()
+                .filter_map(|&idx| ipv4_default_total_metric(idx))
+                .collect();
+            let comp_metrics: Vec<u32> = competitors
+                .iter()
+                .filter_map(|&idx| ipv4_default_total_metric(idx))
+                .collect();
+            if wired_beats_competitors(&wired_metrics, &comp_metrics) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    let deferred_path = state_dir.join("deferred-update.json");
+    if deferred_path.is_file() && !dry_run {
+        let apply_opts = SyncOptions {
+            apply_deferred: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        };
+        let _ = run_sync(&backend, &apply_opts);
+    }
+
+    if dry_run {
+        #[derive(Serialize)]
+        struct DryRunReport {
+            daemon_running: bool,
+            network: BootNetworkState,
+            deferred_pending: bool,
+            amnezia_exe: String,
+        }
+        let report = DryRunReport {
+            daemon_running: is_service_running("AmneziaVPN-service"),
+            network: net_state,
+            deferred_pending: deferred_path.is_file(),
+            amnezia_exe: exe_path.to_string_lossy().into_owned(),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.arg("--autostart");
+    if let Some(parent) = exe_path.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+        .map_err(|e| AppError::Update(format!("Не удалось запустить AmneziaVPN.exe: {e}")))?;
+    Ok(())
+}
+
+pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool) -> Result<()> {
+    ensure_elevated(
+        "Для настройки системных параметров быстрого старта нужны права администратора.",
+    )?;
+
+    println!("[1/5] Отключение HiberbootEnabled и расширение пула эфемерных UDP-портов...");
+    let power_subkey = to_wide("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power");
+    let mut hkey: HKEY = ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            power_subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    } == ERROR_SUCCESS
+    {
+        let name_w = to_wide("HiberbootEnabled");
+        let zero: u32 = 0;
+        let _ = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_DWORD,
+                (&zero as *const u32).cast::<u8>(),
+                4,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+    }
+    let _ = Command::new("netsh.exe")
+        .args([
+            "int",
+            "ipv4",
+            "set",
+            "dynamicport",
+            "udp",
+            "start=16384",
+            "num=49152",
+        ])
+        .output();
+    let _ = Command::new("netsh.exe")
+        .args([
+            "int",
+            "ipv6",
+            "set",
+            "dynamicport",
+            "udp",
+            "start=16384",
+            "num=49152",
+        ])
+        .output();
+
+    println!("[2/5] Перевод драйвера AmneziaVPNSplitTunnel в demand (обход Issue #1996)...");
+    let _ = Command::new("sc.exe")
+        .args(["config", "AmneziaVPNSplitTunnel", "start=", "demand"])
+        .output();
+
+    let conf_subkey = to_wide("Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf");
+    let mut conf_key: HKEY = ptr::null_mut();
+    if unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            conf_subkey.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            ptr::null(),
+            &mut conf_key,
+            ptr::null_mut(),
+        )
+    } == ERROR_SUCCESS
+    {
+        for (k, v) in [
+            ("appsSplitTunnelingEnabled", "false"),
+            ("sitesSplitTunnelingEnabled", "true"),
+            ("saveLogs", "false"),
+        ] {
+            let kw = to_wide(k);
+            let vw = to_wide(v);
+            let _ = unsafe {
+                RegSetValueExW(
+                    conf_key,
+                    kw.as_ptr(),
+                    0,
+                    REG_SZ,
+                    vw.as_ptr().cast::<u8>(),
+                    (vw.len() * 2) as u32,
+                )
+            };
+        }
+        let rm_w = to_wide("routeMode");
+        let rm_val: u32 = 2;
+        let _ = unsafe {
+            RegSetValueExW(
+                conf_key,
+                rm_w.as_ptr(),
+                0,
+                REG_DWORD,
+                (&rm_val as *const u32).cast::<u8>(),
+                4,
+            )
+        };
+        unsafe { RegCloseKey(conf_key) };
+    }
+
+    println!("[3/5] Установка AmneziaRouteSync и обновление расписания на ежедневное 07:30...");
+    let install_opts = if apply_routes_now {
+        SyncOptions {
+            allow_vpn_reconnect: true,
+            keep_clients_open,
+            ..Default::default()
+        }
+    } else {
+        SyncOptions::default()
+    };
+    run_install(&install_opts, true)?;
+
+    println!(
+        "[4/5] Настройка мгновенного автозапуска \\{FAST_TASK_NAME} (0 сек задержки, Priority 4)..."
+    );
+    let run_subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut run_hkey: HKEY = ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            run_subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut run_hkey,
+        )
+    } == ERROR_SUCCESS
+    {
+        let amn_w = to_wide("AmneziaVPN");
+        let _ = unsafe { RegDeleteValueW(run_hkey, amn_w.as_ptr()) };
+        unsafe { RegCloseKey(run_hkey) };
+    }
+    let _ = delete_scheduled_task("AmneziaVPN-DelayedAutostart");
+
+    let backend = WindowsBackend::new();
+    let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
+    let installed_exe = install_dir.join("amnezia-route-sync.exe");
+    let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
+
+    let (user_name, _) = current_user_name_and_sid()?;
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+           <Triggers>\n\
+             <LogonTrigger>\n\
+               <Enabled>true</Enabled>\n\
+               <UserId>{user_name}</UserId>\n\
+             </LogonTrigger>\n\
+           </Triggers>\n\
+           <Principals>\n\
+             <Principal id=\"Author\">\n\
+               <UserId>{user_name}</UserId>\n\
+               <LogonType>InteractiveToken</LogonType>\n\
+               <RunLevel>LeastPrivilege</RunLevel>\n\
+             </Principal>\n\
+           </Principals>\n\
+           <Settings>\n\
+             <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+             <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+             <StartWhenAvailable>true</StartWhenAvailable>\n\
+             <Priority>4</Priority>\n\
+             <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\n\
+           </Settings>\n\
+           <Actions Context=\"Author\">\n\
+             <Exec>\n\
+               <Command>{}</Command>\n\
+               <Arguments>startup run</Arguments>\n\
+               <WorkingDirectory>{}</WorkingDirectory>\n\
+             </Exec>\n\
+           </Actions>\n\
+         </Task>",
+        installed_exe.display(),
+        install_dir.display()
+    );
+    register_scheduled_task_xml(FAST_TASK_NAME, &xml)?;
+
+    println!("[5/5] Готово: быстрый старт сети и AmneziaVPN настроен.");
+    Ok(())
+}
+
+pub fn run_fast_startup_uninstall() -> Result<()> {
+    ensure_elevated("Для удаления задачи автозапуска нужны права администратора.")?;
+    let _ = delete_scheduled_task(FAST_TASK_NAME);
+    println!("Задача {FAST_TASK_NAME} удалена.");
+    Ok(())
+}

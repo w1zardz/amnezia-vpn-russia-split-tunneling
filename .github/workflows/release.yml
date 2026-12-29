@@ -1,13 +1,14 @@
 name: release
 
-# Push публикует уже проверенный снимок из репозитория; ежедневный запуск обновляет источники.
+# Push публикует проверенный снимок и нативные бинарники; ежедневный запуск обновляет источники.
 on:
   push:
     branches: [master]
     paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
       - "dist/**"
-      - "windows/**"
-      - "macos/**"
       - ".github/release-header.md"
       - ".github/workflows/release.yml"
   schedule:
@@ -18,71 +19,254 @@ on:
         description: "Обновить BGP-префиксы перед сборкой (DNS + Team Cymru + RIPEstat)"
         type: boolean
         default: true
+      rebuild_binaries:
+        description: "Принудительно пересобрать нативные бинарники Windows/macOS/Linux"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-
-env:
-  PYTHONDONTWRITEBYTECODE: "1"
 
 concurrency:
   group: ru-direct-release
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  publish:
+  prepare:
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust_hash: ${{ steps.check.outputs.rust_hash }}
+      need_build: ${{ steps.check.outputs.need_build }}
+      cached_tag: ${{ steps.check.outputs.cached_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compute Rust source hash and check latest release cache
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.rebuild_binaries }}
+        run: |
+          RUST_HASH="$(
+            {
+              sha256sum Cargo.toml Cargo.lock
+              find src -type f -name '*.rs' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+            } | sha256sum | awk '{print $1}'
+          )"
+          echo "rust_hash=${RUST_HASH}" >> "$GITHUB_OUTPUT"
+
+          if [ "${FORCE_REBUILD}" = "true" ]; then
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+            echo "cached_tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          WORK="${RUNNER_TEMP}/release-cache"
+          mkdir -p "${WORK}"
+          TAG="$(gh release view --json tagName --jq '.tagName' 2>/dev/null || true)"
+          if [ -n "${TAG}" ] && gh release download "${TAG}" -p "SHA256SUMS" -D "${WORK}" 2>/dev/null; then
+            if grep -qx "# rust-source-sha256: ${RUST_HASH}" "${WORK}/SHA256SUMS"; then
+              ASSETS="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+              OK=true
+              for bin in \
+                amnezia-route-sync-windows-x86_64.exe \
+                amnezia-route-sync-macos-universal \
+                amnezia-route-sync-linux-x86_64 \
+                amnezia-route-sync-linux-aarch64; do
+                if ! printf '%s\n' "${ASSETS}" | grep -qx "${bin}"; then
+                  OK=false
+                fi
+              done
+              if [ "${OK}" = "true" ]; then
+                echo "Reusing prebuilt binaries from ${TAG} (hash ${RUST_HASH})"
+                echo "need_build=false" >> "$GITHUB_OUTPUT"
+                echo "cached_tag=${TAG}" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+
+          echo "need_build=true" >> "$GITHUB_OUTPUT"
+          echo "cached_tag=" >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    needs: prepare
+    if: needs.prepare.outputs.need_build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - artifact: amnezia-route-sync-linux-x86_64
+            os: ubuntu-latest
+            kind: linux-musl
+            target: x86_64-unknown-linux-musl
+          - artifact: amnezia-route-sync-linux-aarch64
+            os: ubuntu-24.04-arm
+            kind: linux-musl
+            target: aarch64-unknown-linux-musl
+          - artifact: amnezia-route-sync-windows-x86_64.exe
+            os: windows-latest
+            kind: windows-msvc
+            target: x86_64-pc-windows-msvc
+          - artifact: amnezia-route-sync-macos-universal
+            os: macos-latest
+            kind: macos-universal
+            target: universal
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install musl-tools (Linux)
+        if: matrix.kind == 'linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Rust targets (Linux musl)
+        if: matrix.kind == 'linux-musl'
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Add Rust targets (macOS universal)
+        if: matrix.kind == 'macos-universal'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Build Linux static musl binary
+        if: matrix.kind == 'linux-musl'
+        run: |
+          mkdir -p dist-bin
+          cargo build --release --locked --target "${{ matrix.target }}"
+          install -m 755 "target/${{ matrix.target }}/release/amnezia-route-sync" "dist-bin/${{ matrix.artifact }}"
+
+      - name: Build Windows x86_64 binary
+        if: matrix.kind == 'windows-msvc'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "target/x86_64-pc-windows-msvc/release/amnezia-route-sync.exe" "dist-bin/${{ matrix.artifact }}" -Force
+
+      - name: Build macOS Universal2 binary (arm64 + x86_64)
+        if: matrix.kind == 'macos-universal'
+        run: |
+          mkdir -p dist-bin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create \
+            target/aarch64-apple-darwin/release/amnezia-route-sync \
+            target/x86_64-apple-darwin/release/amnezia-route-sync \
+            -output "dist-bin/${{ matrix.artifact }}"
+          chmod 755 "dist-bin/${{ matrix.artifact }}"
+          codesign --force --sign - "dist-bin/${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.artifact }}
+          path: dist-bin/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build-binaries]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-binaries.result == 'success' || needs.build-binaries.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
 
-      - name: Check collector regressions
+      - name: Download newly built binaries
+        if: needs.prepare.outputs.need_build == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: ${{ runner.temp }}/bin
+          merge-multiple: true
+
+      - name: Reuse cached binaries from previous release
+        if: needs.prepare.outputs.need_build != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHED_TAG: ${{ needs.prepare.outputs.cached_tag }}
         run: |
-          python3 tools/privacy_scan.py
-          python3 -m unittest discover -s tools -p test_collectors.py -v
+          mkdir -p "${RUNNER_TEMP}/bin"
+          gh release download "${CACHED_TAG}" \
+            -p "amnezia-route-sync-*" \
+            -p "SHA256SUMS" \
+            -D "${RUNNER_TEMP}/bin"
+          (cd "${RUNNER_TEMP}/bin" && sha256sum -c SHA256SUMS)
+
+      - name: Prepare executable permissions and SHA256SUMS
+        run: |
+          BIN_DIR="${RUNNER_TEMP}/bin"
+          chmod 755 \
+            "${BIN_DIR}/amnezia-route-sync-linux-x86_64" \
+            "${BIN_DIR}/amnezia-route-sync-linux-aarch64" \
+            "${BIN_DIR}/amnezia-route-sync-macos-universal"
+          if [ "${{ needs.prepare.outputs.need_build }}" = "true" ]; then
+            (
+              cd "${BIN_DIR}"
+              echo "# rust-source-sha256: ${{ needs.prepare.outputs.rust_hash }}" > SHA256SUMS
+              sha256sum \
+                amnezia-route-sync-windows-x86_64.exe \
+                amnezia-route-sync-macos-universal \
+                amnezia-route-sync-linux-x86_64 \
+                amnezia-route-sync-linux-aarch64 >> SHA256SUMS
+            )
+          fi
+
+      - name: Privacy scan and catalog preflight
+        run: |
+          SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
+          "${SYNC_BIN}" privacy-scan
+          "${SYNC_BIN}" catalog
 
       - name: Refresh BGP prefixes
         if: github.event_name == 'schedule' || inputs.refresh_prefixes
-        run: python3 tools/refresh_prefixes.py --no-external
+        run: "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" refresh-prefixes
 
-      # Amnezia не резолвит домены при импорте JSON: AmneziaWG и мобильные клиенты
-      # берут маршруты только из полей ips/ip записи. Снапшот IP кладётся в сборку.
       - name: Resolve domain IPs
         if: github.event_name != 'push'
-        run: python3 tools/resolve_domains.py --no-external
+        run: "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" resolve-domains
 
-      - name: Build lists
+      - name: Rebuild and verify dist artifacts
         run: |
-          python3 tools/catalog.py
-          python3 tools/build_ru_direct.py --no-external
-          python3 -m unittest discover -s tools -p test_collectors.py -v
+          SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            "${SYNC_BIN}" build
+          fi
+          "${SYNC_BIN}" verify-dist
+          for list in amnezia-ru-direct.json amnezia-ru-direct-lite.json amnezia-ru-direct-ip.json; do
+            "${SYNC_BIN}" self-test --source "dist/${list}"
+          done
 
-      - name: Verify committed routing assets
-        if: github.event_name == 'push'
+      - name: Render verified bootstrap installers
         run: |
-          # Push не должен незаметно заменить проверенные маршруты новым снимком DNS.
-          git diff --exit-code -- dist/amnezia-ru-direct.json dist/amnezia-ru-direct-lite.json \
-            dist/amnezia-ru-direct-ip.json dist/ru-direct-domains.txt dist/ru-direct-ipv4.txt \
-            dist/wg-allowed-ips.txt dist/happ-ru-direct.json
-
-      - name: Verify release manifest
-        run: |
-          python3 - <<'PY'
-          import hashlib, json, pathlib
-          dist = pathlib.Path("dist")
-          manifest = json.loads((dist / "manifest.json").read_text())
-          assert manifest["selection_policy"] == "reviewed-catalog"
-          assert manifest["external_domains"] == manifest["external_roots"] == 0
-          assert manifest["routing"]["full"]["compacted"] <= 1450
-          for name, digest in manifest["sha256"].items():
-              assert hashlib.sha256((dist / name).read_bytes()).hexdigest() == digest, name
-          PY
+          SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
+          BOOT_DIR="${RUNNER_TEMP}/boot"
+          "${SYNC_BIN}" render-bootstrap \
+            --output-dir "${BOOT_DIR}" \
+            --sha256-file "${RUNNER_TEMP}/bin/SHA256SUMS"
+          bash -n \
+            "${BOOT_DIR}/install-macos.command" \
+            "${BOOT_DIR}/uninstall-macos.sh" \
+            "${BOOT_DIR}/install-linux.sh" \
+            "${BOOT_DIR}/uninstall-linux.sh"
+          (cd "${BOOT_DIR}" && zip -qj install-macos.zip install-macos.command)
 
       - name: Detect changed routing assets
         id: changes
@@ -109,24 +293,20 @@ jobs:
             git push || (git pull --rebase origin master && git push)
           fi
 
-      - name: Publish release
-        if: steps.changes.outputs.routes == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+      - name: Publish GitHub Release
+        if: >-
+          steps.changes.outputs.routes == 'true' ||
+          needs.prepare.outputs.need_build == 'true' ||
+          github.event_name == 'workflow_dispatch' ||
+          github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="ru-direct-$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           DAY="$(date -u +%d.%m.%Y)"
-          # Сверху — инструкция для обычного пользователя, ниже — техническая сводка сборки.
           sed "s/{{DATE}}/${DAY}/" .github/release-header.md > "${RUNNER_TEMP}/notes.md"
           cat dist/RELEASE_NOTES.md >> "${RUNNER_TEMP}/notes.md"
-          # Установщик в один клик: постоянная ссылка releases/latest/download/install-windows.bat.
-          cp windows/install.bat "${RUNNER_TEMP}/install-windows.bat"
-          # Отключение автообновления в один клик: releases/latest/download/uninstall-windows.bat.
-          cp windows/uninstall.bat "${RUNNER_TEMP}/uninstall-windows.bat"
-          # macOS: .command отдаётся в ZIP — иначе браузер теряет бит +x и Finder
-          # отказывается запускать файл по двойному клику.
-          install -m 755 macos/install-macos.command "${RUNNER_TEMP}/install-macos.command"
-          (cd "${RUNNER_TEMP}" && zip -qj install-macos.zip install-macos.command)
+
           gh release create "${TAG}" \
             --target "$(git rev-parse HEAD)" --latest \
             --title "Актуальный список российских сайтов для Amnezia VPN (${DAY})" \
@@ -139,13 +319,21 @@ jobs:
             dist/wg-allowed-ips.txt \
             dist/happ-ru-direct.json \
             dist/manifest.json \
-            "${RUNNER_TEMP}/install-windows.bat" \
-            "${RUNNER_TEMP}/uninstall-windows.bat" \
-            "${RUNNER_TEMP}/install-macos.zip"
-          # При push сохраняем предыдущий выпуск для отката. Ежедневный и ручной
-          # запуск сохраняют прежнюю политику очистки истории Releases.
+            "${RUNNER_TEMP}/bin/amnezia-route-sync-windows-x86_64.exe" \
+            "${RUNNER_TEMP}/bin/amnezia-route-sync-macos-universal" \
+            "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64" \
+            "${RUNNER_TEMP}/bin/amnezia-route-sync-linux-aarch64" \
+            "${RUNNER_TEMP}/bin/SHA256SUMS" \
+            "${RUNNER_TEMP}/boot/install-windows.bat" \
+            "${RUNNER_TEMP}/boot/uninstall-windows.bat" \
+            "${RUNNER_TEMP}/boot/install-macos.zip" \
+            "${RUNNER_TEMP}/boot/uninstall-macos.sh" \
+            "${RUNNER_TEMP}/boot/install-linux.sh" \
+            "${RUNNER_TEMP}/boot/uninstall-linux.sh"
+
           if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
             gh release list --limit 200 --json tagName --jq '.[].tagName' |
+              grep -E '^ru-direct-' |
               while read -r old; do
                 [ "${old}" = "${TAG}" ] || gh release delete "${old}" --cleanup-tag --yes
               done
@@ -153,14 +341,5 @@ jobs:
 
       - name: Record coverage summary
         run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          manifest = json.loads(pathlib.Path("dist/manifest.json").read_text())
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(f"Domains: {manifest['domains']}; IPv4 routes: {manifest['cidrs']}; "
-                            f"lite entries: {manifest['lite_entries']}\n\n")
-              assert manifest['selection_policy'] == 'reviewed-catalog'
-              assert manifest['external_domains'] == manifest['external_roots'] == 0
-              summary.write(f"Policy: reviewed catalog only; "
-                            f"effective routes: {manifest['routing']['full']['compacted']}\n")
-          PY
+          jq -r '"Domains: \(.domains); IPv4 routes: \(.cidrs); lite entries: \(.lite_entries)\n\nPolicy: \(.selection_policy); effective routes: \(.routing.full.compacted)"' \
+            dist/manifest.json >> "$GITHUB_STEP_SUMMARY"

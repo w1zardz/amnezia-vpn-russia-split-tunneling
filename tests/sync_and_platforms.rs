@@ -1,0 +1,1079 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use chrono::{Duration as ChronoDuration, Utc};
+
+use amnezia_route_sync::bootstrap::{
+    BIN_LINUX_ARM64, BIN_LINUX_X64, BIN_MACOS_UNIVERSAL, BIN_WINDOWS_X64, DEFAULT_REPO,
+    run_render_bootstrap,
+};
+use amnezia_route_sync::error::{AppError, Result};
+use amnezia_route_sync::platform::common::{
+    SMB_MARK, SmbPatchOutcome, WatchWake, apply_linux_conf_routing_state,
+    build_macos_launch_agent_plist, hash_linux_conf_servers_section,
+    parse_linux_conf_routing_state, patch_nsmb_conf, perform_rtmp_handshake,
+    render_linux_systemd_service, render_linux_systemd_timer, run_interface_watch,
+    unpatch_nsmb_conf, wait_for_interface_changes, wired_beats_competitors,
+};
+use amnezia_route_sync::qt::{
+    assert_qt_codec, decode_linux_ini_variant, decode_windows_registry_variant,
+    encode_linux_ini_variant, encode_windows_registry_variant,
+};
+use amnezia_route_sync::sync::{
+    DnsCacheDoc, LIST_FULL_IP, LIST_LITE, PlatformBackend, ROUTE_MODE_VPN_ALL_EXCEPT_SITES,
+    RoutingState, SessionState, SyncOptions, compute_compacted_route_plan, load_prepared_plan,
+    load_protected_ips, parse_import_list, resolve_client_domains, run_self_test, run_sync,
+    save_prepared_plan,
+};
+use amnezia_route_sync::util::json_bytes;
+
+#[test]
+fn qt_codec_windows_registry_and_linux_ini_roundtrips() {
+    assert_qt_codec().unwrap();
+
+    // Empty map
+    let empty: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let win_empty = encode_windows_registry_variant(&empty).unwrap();
+    assert_eq!(decode_windows_registry_variant(&win_empty).unwrap(), empty);
+    assert_eq!(decode_windows_registry_variant(&[]).unwrap(), empty);
+
+    let lin_empty = encode_linux_ini_variant(&empty).unwrap();
+    assert_eq!(decode_linux_ini_variant(&lin_empty).unwrap(), empty);
+
+    // Rich map with CIDRs, domains, multiple IPs, and hex-escape boundary characters
+    let mut map = BTreeMap::new();
+    map.insert("10.0.0.0/8".to_string(), Vec::new());
+    map.insert("192.168.0.0/16".to_string(), Vec::new());
+    map.insert(
+        "gosuslugi.ru".to_string(),
+        vec!["109.207.1.97".to_string(), "109.207.1.118".to_string()],
+    );
+    // Keys starting with 'a'..'f' / '0'..'9' test Qt INI `\x0` + hex-digit disambiguation!
+    map.insert("avito.ru".to_string(), vec!["146.158.48.1".to_string()]);
+    map.insert("2gis.ru".to_string(), vec!["91.221.37.1".to_string()]);
+    map.insert("xn--80a1acny.xn--p1ai".to_string(), Vec::new());
+
+    let win_bytes = encode_windows_registry_variant(&map).unwrap();
+    assert_eq!(decode_windows_registry_variant(&win_bytes).unwrap(), map);
+
+    let lin_str = encode_linux_ini_variant(&map).unwrap();
+    assert_eq!(decode_linux_ini_variant(&lin_str).unwrap(), map);
+
+    // Surgical Linux AmneziaVPN.conf patching preserves [Servers] byte-for-byte
+    let original_ini = "\
+[General]
+locale=ru_RU
+
+[Conf]
+autoConnect=true
+killSwitchEnabled=true
+routeMode=0
+
+[Servers]
+defaultServerIndex=1
+serversList=\"@ByteArray(SECRET_ENCRYPTED_SERVERS_PAYLOAD)\"
+";
+    let pre_hash = hash_linux_conf_servers_section(original_ini);
+    let desired = RoutingState {
+        sites: map.clone(),
+        mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+        enabled: Some(true),
+    };
+    let patched = apply_linux_conf_routing_state(original_ini, &desired).unwrap();
+    assert!(patched.contains("autoConnect=true"));
+    assert!(patched.contains("killSwitchEnabled=true"));
+    assert!(patched.contains("SECRET_ENCRYPTED_SERVERS_PAYLOAD"));
+    assert_eq!(hash_linux_conf_servers_section(&patched), pre_hash);
+    assert_eq!(parse_linux_conf_routing_state(&patched).unwrap(), desired);
+}
+
+// --- Mock PlatformBackend for Mac/Linux/Windows transaction invariants -------
+
+struct MockBackend {
+    use_compaction: bool,
+    local_subnets: bool,
+    state: RefCell<RoutingState>,
+    servers_hash: RefCell<String>,
+    session: RefCell<SessionState>,
+    calls: RefCell<Vec<&'static str>>,
+    notifications: Cell<usize>,
+    fail_on_write_call: Cell<Option<usize>>,
+    write_count: Cell<usize>,
+    race_gui_on_write: Cell<bool>,
+    client_close_err: RefCell<Option<String>>,
+    client_stopped_err: RefCell<Option<String>>,
+}
+
+impl MockBackend {
+    fn new_ip_only() -> Self {
+        let mut initial_sites = BTreeMap::new();
+        initial_sites.insert(
+            "manual.example".to_string(),
+            vec!["203.0.113.20".to_string()],
+        );
+        Self {
+            use_compaction: false,
+            local_subnets: false,
+            state: RefCell::new(RoutingState {
+                sites: initial_sites,
+                mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+                enabled: Some(true),
+            }),
+            servers_hash: RefCell::new("servers-sha256-fixed".to_string()),
+            session: RefCell::new(SessionState {
+                gui_running: true,
+                connected: true,
+                auto_connect: true,
+                server_index: 2,
+            }),
+            calls: RefCell::new(Vec::new()),
+            notifications: Cell::new(0),
+            fail_on_write_call: Cell::new(None),
+            write_count: Cell::new(0),
+            race_gui_on_write: Cell::new(false),
+            client_close_err: RefCell::new(None),
+            client_stopped_err: RefCell::new(None),
+        }
+    }
+}
+
+impl PlatformBackend for MockBackend {
+    fn platform_name(&self) -> &'static str {
+        "MockOS"
+    }
+    fn default_list_url(&self, lite: bool) -> &'static str {
+        if lite { LIST_LITE } else { LIST_FULL_IP }
+    }
+    fn uses_domain_compaction(&self) -> bool {
+        self.use_compaction
+    }
+    fn default_local_subnets(&self) -> bool {
+        self.local_subnets
+    }
+    fn default_state_dir(&self) -> PathBuf {
+        std::env::temp_dir().join("amnezia-mock-unused")
+    }
+    fn managed_filename(&self) -> &'static str {
+        "managed-cidrs.json"
+    }
+    fn journal_filename(&self) -> &'static str {
+        ".route-transaction.json"
+    }
+    fn acquire_lock(&self, state_dir: &Path) -> Result<Option<Box<dyn std::any::Any>>> {
+        fs::create_dir_all(state_dir)?;
+        Ok(Some(Box::new(())))
+    }
+    fn verify_app_installed(&self) -> Result<String> {
+        Ok("5.0.1".to_string())
+    }
+    fn warn_broken_ipv6(&self) {}
+
+    fn read_routing_state(&self) -> Result<RoutingState> {
+        Ok(self.state.borrow().clone())
+    }
+    fn snapshot_raw_settings(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.state.borrow().clone())?)
+    }
+    fn protected_servers_hash(&self) -> Result<String> {
+        Ok(self.servers_hash.borrow().clone())
+    }
+    fn write_and_verify_routing_state(&self, desired: &RoutingState, pre_hash: &str) -> Result<()> {
+        self.calls.borrow_mut().push("write");
+        let n = self.write_count.get() + 1;
+        self.write_count.set(n);
+        if self.race_gui_on_write.get() {
+            // Simulate partial/corrupted mid-flight state when GUI races during write
+            let mut partial = desired.clone();
+            partial.mode = Some(0);
+            *self.state.borrow_mut() = partial;
+            self.session.borrow_mut().gui_running = true;
+            return Ok(());
+        }
+        *self.state.borrow_mut() = desired.clone();
+        if self.fail_on_write_call.get() == Some(n) {
+            return Err(AppError::Update(
+                "simulated failure after write".to_string(),
+            ));
+        }
+        if self.protected_servers_hash()? != pre_hash {
+            return Err(AppError::Update("servers hash changed".to_string()));
+        }
+        Ok(())
+    }
+    fn restore_raw_settings(&self, snapshot: &serde_json::Value, _pre_hash: &str) -> Result<()> {
+        self.calls.borrow_mut().push("restore_raw");
+        let prev: RoutingState = serde_json::from_value(snapshot.clone())?;
+        *self.state.borrow_mut() = prev;
+        Ok(())
+    }
+    fn inspect_session(&self, server_index_override: i32) -> Result<SessionState> {
+        let mut s = self.session.borrow().clone();
+        if server_index_override >= 0 {
+            s.server_index = server_index_override;
+        }
+        Ok(s)
+    }
+    fn validate_session_for_mutation(
+        &self,
+        session: &SessionState,
+        no_restart: bool,
+    ) -> Result<()> {
+        if no_restart && (session.gui_running || session.connected) {
+            return Err(AppError::Update("--no-restart active".to_string()));
+        }
+        Ok(())
+    }
+    fn close_privacy_clients(
+        &self,
+        _state_dir: &Path,
+        keep_clients_open: bool,
+        allow_reconnect: bool,
+    ) -> Result<()> {
+        if keep_clients_open && allow_reconnect {
+            return Ok(());
+        }
+        self.calls.borrow_mut().push("close_clients");
+        if let Some(ref msg) = *self.client_close_err.borrow() {
+            return Err(AppError::Update(msg.clone()));
+        }
+        Ok(())
+    }
+    fn assert_privacy_clients_stopped(
+        &self,
+        _state_dir: &Path,
+        keep_clients_open: bool,
+        allow_reconnect: bool,
+    ) -> Result<()> {
+        if keep_clients_open && allow_reconnect {
+            return Ok(());
+        }
+        if let Some(ref msg) = *self.client_stopped_err.borrow() {
+            return Err(AppError::SessionChanged(msg.clone()));
+        }
+        Ok(())
+    }
+    fn assert_amnezia_stopped(
+        &self,
+        state_dir: &Path,
+        keep_clients_open: bool,
+        allow_reconnect: bool,
+    ) -> Result<()> {
+        self.assert_privacy_clients_stopped(state_dir, keep_clients_open, allow_reconnect)?;
+        let s = self.session.borrow();
+        if s.gui_running || s.connected {
+            return Err(AppError::SessionChanged(
+                "AmneziaVPN started during write".to_string(),
+            ));
+        }
+        Ok(())
+    }
+    fn stop_amnezia(
+        &self,
+        _session: &SessionState,
+        state_dir: &Path,
+        keep_clients_open: bool,
+        allow_reconnect: bool,
+    ) -> Result<()> {
+        if !allow_reconnect {
+            return Err(AppError::UpdateDeferred(
+                "Обновление отложено: VPN работает".to_string(),
+            ));
+        }
+        self.assert_privacy_clients_stopped(state_dir, keep_clients_open, allow_reconnect)?;
+        self.calls.borrow_mut().push("stop");
+        let mut s = self.session.borrow_mut();
+        s.gui_running = false;
+        s.connected = false;
+        Ok(())
+    }
+    fn restore_amnezia(&self, session: &SessionState) -> Result<()> {
+        self.calls.borrow_mut().push("relaunch");
+        *self.session.borrow_mut() = session.clone();
+        Ok(())
+    }
+    fn notify_deferred(&self, _import_path: &Path) {
+        self.notifications.set(self.notifications.get() + 1);
+    }
+}
+
+fn write_valid_import_json(path: &Path, domains: &[&str], extra_cidrs: &[&str]) {
+    // parse_import_list enforces MIN_ENTRIES=300 and MIN_ROUTES=40
+    let mut items = Vec::new();
+    for d in domains {
+        items.push(serde_json::json!({"hostname": d, "ip": ""}));
+    }
+    for c in extra_cidrs {
+        items.push(serde_json::json!({"hostname": c, "ip": ""}));
+    }
+    // Pad with 300 distinct public /24s inside 5.136.0.0..5.140.0.0 (avoiding sibling merge by taking odd /24s!)
+    for i in 0..320u32 {
+        let octet2 = ((i * 2) / 256) as u8 + 136;
+        let octet3 = ((i * 2) % 256) as u8;
+        items.push(serde_json::json!({
+            "hostname": format!("5.{octet2}.{octet3}.0/24"),
+            "ip": ""
+        }));
+    }
+    fs::write(path, json_bytes(&items).unwrap()).unwrap();
+}
+
+#[test]
+fn mock_backend_managed_routes_deferral_rollback_and_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let list_a = tmp.path().join("list_a.json");
+    let list_b = tmp.path().join("list_b.json");
+    let list_c = tmp.path().join("list_c.json");
+
+    write_valid_import_json(
+        &list_a,
+        &["old.example.ru", "shared.example.ru"],
+        &["8.8.8.0/24"],
+    );
+    write_valid_import_json(
+        &list_b,
+        &["shared.example.ru", "new.example.ru"],
+        &["9.9.9.0/24"],
+    );
+    write_valid_import_json(&list_c, &["ignored.example.ru"], &["8.8.4.0/24"]);
+
+    let backend = MockBackend::new_ip_only();
+
+    // 1. Apply list_a with --with-domains and --allow-vpn-reconnect
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_a.to_string_lossy().into_owned()),
+            with_domains: true,
+            allow_vpn_reconnect: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *backend.calls.borrow(),
+        vec!["close_clients", "stop", "write", "relaunch"]
+    );
+    assert!(backend.state.borrow().sites.contains_key("manual.example"));
+    assert!(backend.state.borrow().sites.contains_key("old.example.ru"));
+    assert!(backend.state.borrow().sites.contains_key("8.8.8.0/24"));
+
+    // Simulate Amnezia resolving shared.example.ru IP
+    backend.state.borrow_mut().sites.insert(
+        "shared.example.ru".to_string(),
+        vec!["77.88.55.80".to_string()],
+    );
+
+    // 2. Unchanged list_a does NOT stop VPN, write preferences, or close clients
+    backend.calls.borrow_mut().clear();
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_a.to_string_lossy().into_owned()),
+            with_domains: true,
+            allow_vpn_reconnect: false,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(backend.calls.borrow().is_empty());
+    let st_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(st_json["changed"], false);
+
+    // 3. Apply list_b -> removes old.example.ru & 8.8.8.0/24, preserves manual.example & resolved IP of shared.example.ru
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_b.to_string_lossy().into_owned()),
+            with_domains: true,
+            allow_vpn_reconnect: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    {
+        let sites = &backend.state.borrow().sites;
+        assert!(sites.contains_key("manual.example"));
+        assert!(!sites.contains_key("old.example.ru"));
+        assert!(!sites.contains_key("8.8.8.0/24"));
+        assert_eq!(
+            sites.get("shared.example.ru").unwrap(),
+            &vec!["77.88.55.80".to_string()]
+        );
+        assert!(sites.contains_key("new.example.ru"));
+        assert!(sites.contains_key("9.9.9.0/24"));
+    }
+
+    // 4. Switching to default IP-only removes managed domains while keeping manual.example
+    backend.calls.borrow_mut().clear();
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_c.to_string_lossy().into_owned()),
+            with_domains: false,
+            allow_vpn_reconnect: true,
+            keep_clients_open: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // keep_clients_open + allow_vpn_reconnect skipped close_clients!
+    assert_eq!(*backend.calls.borrow(), vec!["stop", "write", "relaunch"]);
+    assert!(
+        !backend
+            .state
+            .borrow()
+            .sites
+            .contains_key("shared.example.ru")
+    );
+    assert!(
+        !backend
+            .state
+            .borrow()
+            .sites
+            .contains_key("ignored.example.ru")
+    );
+    assert!(backend.state.borrow().sites.contains_key("manual.example"));
+    assert!(backend.state.borrow().sites.contains_key("8.8.4.0/24"));
+
+    // 5. --keep-clients-open WITHOUT --allow-vpn-reconnect is rejected
+    assert!(
+        run_sync(
+            &backend,
+            &SyncOptions {
+                source: Some(list_a.to_string_lossy().into_owned()),
+                allow_vpn_reconnect: false,
+                keep_clients_open: true,
+                state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+
+    // 6. Active VPN without --allow-vpn-reconnect defers update & notifies only once per list
+    backend.calls.borrow_mut().clear();
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_a.to_string_lossy().into_owned()),
+            allow_vpn_reconnect: false,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(backend.calls.borrow().is_empty());
+    assert!(state_dir.join("deferred-update.json").is_file());
+    assert!(state_dir.join("deferred-import.json").is_file());
+    assert_eq!(backend.notifications.get(), 1);
+
+    // Repeat same deferred list -> notification count remains 1
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_a.to_string_lossy().into_owned()),
+            allow_vpn_reconnect: false,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(backend.notifications.get(), 1);
+
+    // 7. --apply-deferred applies deferred update cleanly once VPN is offline
+    *backend.session.borrow_mut() = SessionState {
+        gui_running: false,
+        connected: false,
+        auto_connect: true,
+        server_index: 2,
+    };
+    run_sync(
+        &backend,
+        &SyncOptions {
+            apply_deferred: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!state_dir.join("deferred-update.json").exists());
+    assert!(backend.state.borrow().sites.contains_key("8.8.8.0/24"));
+
+    // 8. Simulated failure after write rolls back state & managed list cleanly
+    let snapshot_before_fail = backend.state.borrow().clone();
+    let next_write_idx = backend.write_count.get() + 1;
+    backend.fail_on_write_call.set(Some(next_write_idx));
+    assert!(
+        run_sync(
+            &backend,
+            &SyncOptions {
+                source: Some(list_b.to_string_lossy().into_owned()),
+                state_dir: Some(state_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    backend.fail_on_write_call.set(None);
+    assert_eq!(*backend.state.borrow(), snapshot_before_fail);
+    assert!(!state_dir.join(backend.journal_filename()).exists());
+
+    // 9. GUI start race during write blocks rollback and preserves recovery journal
+    backend.race_gui_on_write.set(true);
+    let err_race = run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_b.to_string_lossy().into_owned()),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err_race.to_string().contains("journal"));
+    assert!(state_dir.join(backend.journal_filename()).is_file());
+    backend.race_gui_on_write.set(false);
+
+    // Recovery while GUI/VPN is still running without --allow-vpn-reconnect returns UpdateDeferred & keeps journal
+    let defer_rec = run_sync(
+        &backend,
+        &SyncOptions {
+            recover_only: true,
+            allow_vpn_reconnect: false,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(defer_rec.is_deferred());
+    assert!(state_dir.join(backend.journal_filename()).is_file());
+
+    // Once GUI/VPN closes, recover_only rolls back to snapshot_before_fail and clears journal!
+    backend.session.borrow_mut().gui_running = false;
+    run_sync(
+        &backend,
+        &SyncOptions {
+            recover_only: true,
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!state_dir.join(backend.journal_filename()).exists());
+    assert_eq!(*backend.state.borrow(), snapshot_before_fail);
+}
+
+#[test]
+fn windows_dns_compaction_prepared_plan_and_protected_ips() {
+    let tmp = tempfile::tempdir().unwrap();
+    let list_path = tmp.path().join("win_list.json");
+    let mut entries = vec![
+        serde_json::json!({"hostname": "gosuslugi.ru", "ips": ["109.207.1.97"], "ip": "109.207.1.97"}),
+        serde_json::json!({"hostname": "unresolved.ru", "ips": [], "ip": ""}),
+        serde_json::json!({"hostname": "5.255.0.0/16", "ip": ""}),
+    ];
+    for i in 0..310u32 {
+        let o2 = ((i * 2) / 256) as u8 + 136;
+        let o3 = ((i * 2) % 256) as u8;
+        entries.push(serde_json::json!({"hostname": format!("5.{o2}.{o3}.0/24"), "ip": ""}));
+    }
+    let raw_text = String::from_utf8(json_bytes(&entries).unwrap()).unwrap();
+    fs::write(&list_path, &raw_text).unwrap();
+
+    // Protected IP guard rejects covering list
+    let prot_file = tmp.path().join("protected-ips.json");
+    fs::write(&prot_file, r#"{"protected_ips":["5.255.10.20"]}"#).unwrap();
+    let prot_set = load_protected_ips(&prot_file).unwrap();
+    assert!(parse_import_list(&raw_text, "win_list", &prot_set).is_err());
+
+    // Clean parse
+    let mut parsed = parse_import_list(&raw_text, "win_list", &BTreeSet::new()).unwrap();
+    parsed.domains.push("a.rtmps.youtube.com".to_string());
+    parsed.domains.push("b.rtmps.youtube.com".to_string());
+    parsed.domains.sort();
+
+    // Cache hit within freshness window
+    let cache_path = tmp.path().join("dns-cache.json");
+    let fresh_cache = DnsCacheDoc {
+        version: 1,
+        updated_at: (Utc::now() - ChronoDuration::minutes(30)).to_rfc3339(),
+        domains: parsed.domains.clone(),
+        addresses: BTreeMap::from([
+            // GeoDNS returned foreign IP 8.8.8.8 for gosuslugi.ru, but snapshot has 109.207.1.97 -> snapshot must win!
+            ("gosuslugi.ru".to_string(), vec!["8.8.8.8".to_string()]),
+            // YouTube ingest uses fresh DNS priority -> 142.250.150.12
+            (
+                "a.rtmps.youtube.com".to_string(),
+                vec!["142.250.150.12".to_string()],
+            ),
+            (
+                "b.rtmps.youtube.com".to_string(),
+                vec!["142.250.150.13".to_string()],
+            ),
+        ]),
+        last_known_addresses: BTreeMap::new(),
+    };
+    fs::write(&cache_path, json_bytes(&fresh_cache).unwrap()).unwrap();
+
+    let dns = resolve_client_domains(&parsed.domains, &cache_path, 6, 5, 4);
+    assert!(dns.cached);
+
+    let plan =
+        compute_compacted_route_plan(&parsed, &dns, &BTreeMap::new(), &[], true, &BTreeSet::new())
+            .unwrap();
+    // Snapshot IP 109.207.1.97/32 won over GeoDNS 8.8.8.8/32, and adjacent .12+.13 collapsed to /31!
+    assert!(plan.entries.contains(&"109.207.1.97/32".to_string()));
+    assert!(!plan.entries.contains(&"8.8.8.8/32".to_string()));
+    assert!(plan.entries.contains(&"142.250.150.12/31".to_string()));
+    assert_eq!(plan.unresolved_domain_count, 1);
+
+    // Protected IP post-DNS check catches resolved domain IP
+    let prot_yt = BTreeSet::from(["142.250.150.12".parse::<Ipv4Addr>().unwrap()]);
+    assert!(
+        compute_compacted_route_plan(&parsed, &dns, &BTreeMap::new(), &[], true, &prot_yt).is_err()
+    );
+
+    // Prepared plan handoff & mismatch rejection
+    let prep_file = tmp.path().join("prepared.json");
+    let opts = SyncOptions {
+        youtube_ingest_direct: true,
+        dns_cache_hours: 6,
+        ..Default::default()
+    };
+    save_prepared_plan(&prep_file, "src-a", &opts, &parsed, &dns).unwrap();
+    let (loaded_list, loaded_dns) =
+        load_prepared_plan(&prep_file, "src-a", &opts, &BTreeSet::new(), &cache_path).unwrap();
+    assert_eq!(loaded_list.cidrs.len(), parsed.cidrs.len());
+    assert_eq!(loaded_dns.addresses, dns.addresses);
+
+    // Parameter mismatch must fail
+    let mut wrong_opts = opts.clone();
+    wrong_opts.lite = true;
+    assert!(
+        load_prepared_plan(
+            &prep_file,
+            "src-a",
+            &wrong_opts,
+            &BTreeSet::new(),
+            &cache_path
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
+    // 1. macOS nsmb.conf patch & unpatch
+    let first = match patch_nsmb_conf(None) {
+        SmbPatchOutcome::Patched(s) => s,
+        _ => panic!("expected Patched"),
+    };
+    assert!(first.contains(SMB_MARK) && first.contains("mc_on=no"));
+    assert!(matches!(
+        patch_nsmb_conf(Some(&first)),
+        SmbPatchOutcome::AlreadyPatchedByUs
+    ));
+    assert_eq!(unpatch_nsmb_conf(&first), None);
+
+    let user_conf = "[default]\nsigning_required=no\n";
+    let patched_user = match patch_nsmb_conf(Some(user_conf)) {
+        SmbPatchOutcome::Patched(s) => s,
+        _ => panic!("expected Patched"),
+    };
+    assert_eq!(unpatch_nsmb_conf(&patched_user).as_deref(), Some(user_conf));
+
+    let explicit_user = "[default]\nmc_on=yes\n";
+    assert!(matches!(
+        patch_nsmb_conf(Some(explicit_user)),
+        SmbPatchOutcome::AlreadyConfiguredByUser
+    ));
+    assert_eq!(
+        unpatch_nsmb_conf(explicit_user).as_deref(),
+        Some(explicit_user)
+    );
+
+    // 2. macOS LaunchAgent plist invariants
+    let plist_bytes = build_macos_launch_agent_plist(
+        "/opt/amnezia-route-sync",
+        &["--lite".to_string()],
+        "/var/db/pending.json",
+        "/var/log/out.log",
+        "/var/log/err.log",
+    )
+    .unwrap();
+    let pval: plist::Value = plist::from_bytes(&plist_bytes).unwrap();
+    let pdict = pval.as_dictionary().unwrap();
+    assert_eq!(
+        pdict.get("RunAtLoad").and_then(|v| v.as_boolean()),
+        Some(false)
+    );
+    assert!(!pdict.contains_key("StartInterval"));
+    let args: Vec<&str> = pdict
+        .get("ProgramArguments")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_string())
+        .collect();
+    assert_eq!(args, vec!["/opt/amnezia-route-sync", "sync", "--lite"]);
+    assert!(!args.contains(&"--allow-vpn-reconnect"));
+
+    // 3. Linux systemd service & timer
+    let svc =
+        render_linux_systemd_service("/usr/local/bin/amnezia-route-sync", &["--lite".to_string()]);
+    assert!(svc.contains("ExecStart=\"/usr/local/bin/amnezia-route-sync\" sync --lite"));
+    assert!(svc.contains("UMask=0077"));
+    let tmr = render_linux_systemd_timer();
+    assert!(tmr.contains("OnCalendar=Sun *-*-* 12:00:00"));
+
+    // 4. RTMP C0+C1 / S0+S1 / C2 / S2 full-duplex handshake
+    struct DuplexPipe {
+        rx: Arc<Mutex<(Vec<u8>, usize)>>,
+        tx: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Read for DuplexPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                {
+                    let mut guard = self.rx.lock().unwrap();
+                    let avail = guard.0.len() - guard.1;
+                    if avail > 0 {
+                        let n = avail.min(buf.len());
+                        buf[..n].copy_from_slice(&guard.0[guard.1..guard.1 + n]);
+                        guard.1 += n;
+                        return Ok(n);
+                    }
+                }
+                thread::yield_now();
+            }
+        }
+    }
+    impl Write for DuplexPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.tx.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let c2s = Arc::new(Mutex::new((Vec::new(), 0usize)));
+    let s2c = Arc::new(Mutex::new((Vec::new(), 0usize)));
+
+    // Spawn mock RTMP server echoing C1 random payload into S2[8..1536]
+    let srv_rx = c2s.clone();
+    let srv_tx = Arc::new(Mutex::new(Vec::new()));
+    let srv_handle = {
+        let s2c_ref = s2c.clone();
+        thread::spawn(move || {
+            let mut pipe = DuplexPipe {
+                rx: srv_rx,
+                tx: srv_tx,
+            };
+            let mut c0c1 = vec![0u8; 1537];
+            pipe.read_exact(&mut c0c1).unwrap();
+            assert_eq!(c0c1[0], 3);
+            let mut s0s1 = vec![0xAAu8; 1537];
+            s0s1[0] = 3;
+            s2c_ref.lock().unwrap().0.extend_from_slice(&s0s1);
+
+            let mut c2 = vec![0u8; 1536];
+            pipe.read_exact(&mut c2).unwrap();
+            assert_eq!(&c2[..], &s0s1[1..1537]);
+
+            let mut s2 = vec![0u8; 1536];
+            s2[8..1536].copy_from_slice(&c0c1[9..1537]);
+            s2c_ref.lock().unwrap().0.extend_from_slice(&s2);
+        })
+    };
+
+    // Client writer pushes directly into c2s.0
+    struct ClientPipe {
+        rx: Arc<Mutex<(Vec<u8>, usize)>>,
+        tx: Arc<Mutex<(Vec<u8>, usize)>>,
+    }
+    impl Read for ClientPipe {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            DuplexPipe {
+                rx: self.rx.clone(),
+                tx: Arc::new(Mutex::new(Vec::new())),
+            }
+            .read(buf)
+        }
+    }
+    impl Write for ClientPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.tx.lock().unwrap().0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut client_pipe = ClientPipe { rx: s2c, tx: c2s };
+    perform_rtmp_handshake(&mut client_pipe).unwrap();
+    srv_handle.join().unwrap();
+
+    // Bad S2 echo must be rejected
+    let mut bad_server_bytes = vec![3u8];
+    bad_server_bytes.extend_from_slice(&[0x11u8; 1536]); // S1
+    bad_server_bytes.extend_from_slice(&[0x22u8; 1536]); // corrupted S2
+    struct FixedReadWrite {
+        r: Cursor<Vec<u8>>,
+        w: Vec<u8>,
+    }
+    impl Read for FixedReadWrite {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.r.read(b)
+        }
+    }
+    impl Write for FixedReadWrite {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.w.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut bad_io = FixedReadWrite {
+        r: Cursor::new(bad_server_bytes),
+        w: Vec::new(),
+    };
+    assert!(perform_rtmp_handshake(&mut bad_io).is_err());
+
+    // 5. Watch debounce & wired_beats_competitors
+    let now = Cell::new(0u64);
+    assert_eq!(
+        wait_for_interface_changes(
+            |t| {
+                now.set(now.get() + t as u64);
+                false
+            },
+            || now.get(),
+            30_000,
+            75,
+            250
+        ),
+        WatchWake::Fallback
+    );
+    assert_eq!(now.get(), 30_000);
+
+    let mut seq = String::new();
+    run_interface_watch(
+        false,
+        || {
+            seq.push('R');
+            Ok(())
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(seq, "R");
+
+    assert!(wired_beats_competitors(&[25], &[35, 50]));
+    assert!(!wired_beats_competitors(&[35], &[25, 50]));
+    assert!(!wired_beats_competitors(&[], &[25]));
+
+    // 6. Bootstrap script generation & self-test
+    let tmp = tempfile::tempdir().unwrap();
+    let sums_path = tmp.path().join("SHA256SUMS");
+    let dummy_sha_a = "a".repeat(64);
+    let dummy_sha_b = "b".repeat(64);
+    let dummy_sha_c = "c".repeat(64);
+    let dummy_sha_d = "d".repeat(64);
+    fs::write(
+        &sums_path,
+        format!(
+            "{dummy_sha_a}  {BIN_WINDOWS_X64}\n\
+             {dummy_sha_b} *{BIN_MACOS_UNIVERSAL}\n\
+             {dummy_sha_c}  dist/{BIN_LINUX_X64}\n\
+             {dummy_sha_d}  {BIN_LINUX_ARM64}\n"
+        ),
+    )
+    .unwrap();
+    let out_boot = tmp.path().join("boot");
+    run_render_bootstrap(&out_boot, &sums_path, DEFAULT_REPO).unwrap();
+    for fname in [
+        "install-windows.bat",
+        "uninstall-windows.bat",
+        "install-macos.command",
+        "uninstall-macos.sh",
+        "install-linux.sh",
+        "uninstall-linux.sh",
+    ] {
+        let content = fs::read_to_string(out_boot.join(fname)).unwrap();
+        assert!(!content.is_empty(), "{fname} empty");
+    }
+    assert!(
+        fs::read_to_string(out_boot.join("install-windows.bat"))
+            .unwrap()
+            .contains(&dummy_sha_a)
+    );
+    assert!(
+        fs::read_to_string(out_boot.join("install-macos.command"))
+            .unwrap()
+            .contains(&dummy_sha_b)
+    );
+    assert!(
+        fs::read_to_string(out_boot.join("install-linux.sh"))
+            .unwrap()
+            .contains(&dummy_sha_c)
+    );
+
+    let repo_dist_full = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("dist")
+        .join("amnezia-ru-direct.json");
+    run_self_test(Some(&repo_dist_full.to_string_lossy())).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_isolated_registry_sync_and_wfp_guard_validation() {
+    use amnezia_route_sync::platform::windows::WindowsBackend;
+    use amnezia_route_sync::platform::windows::to_wide;
+    use amnezia_route_sync::platform::windows::wfp::{
+        run_guard_self_test_watch, run_guard_validate_config,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+        RegSetValueExW,
+    };
+
+    struct RegCleanup(String);
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let w = to_wide(&self.0);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+        }
+    }
+
+    let test_reg_root = format!(
+        "Software\\AmneziaRouteSyncTest_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_millis()
+    );
+    let _cleanup = RegCleanup(test_reg_root.clone());
+
+    // Seed protected [Servers] key to ensure write & rollback never touch it
+    let srv_sub = to_wide(&format!("{test_reg_root}\\Servers"));
+    let mut srv_hk: HKEY = std::ptr::null_mut();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            srv_sub.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut srv_hk,
+            std::ptr::null_mut(),
+        );
+        let val_name = to_wide("serversList");
+        let val_data = to_wide("encrypted-test-payload");
+        RegSetValueExW(
+            srv_hk,
+            val_name.as_ptr(),
+            0,
+            REG_SZ,
+            val_data.as_ptr().cast(),
+            (val_data.len() * 2) as u32,
+        );
+        RegCloseKey(srv_hk);
+    }
+
+    let backend = WindowsBackend::with_test_root(&test_reg_root, "5.0.1.5");
+    let pre_srv_hash = backend.protected_servers_hash().unwrap();
+
+    // Seed manual user entry in isolated Conf\ExceptSites
+    let mut seed_sites = BTreeMap::new();
+    seed_sites.insert(
+        "my-work.example".to_string(),
+        vec!["198.51.100.42".to_string()],
+    );
+    backend
+        .write_and_verify_routing_state(
+            &RoutingState {
+                sites: seed_sites,
+                mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+                enabled: Some(true),
+            },
+            &pre_srv_hash,
+        )
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("win_state");
+    let list_file = tmp.path().join("routes.json");
+    write_valid_import_json(&list_file, &[], &["8.8.8.0/24"]);
+
+    run_sync(
+        &backend,
+        &SyncOptions {
+            source: Some(list_file.to_string_lossy().into_owned()),
+            state_dir: Some(state_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let after = backend.read_routing_state().unwrap();
+    assert_eq!(after.mode, Some(2));
+    assert_eq!(after.enabled, Some(true));
+    assert!(after.sites.contains_key("my-work.example"));
+    assert!(after.sites.contains_key("8.8.8.0/24"));
+    // Windows default includes RFC1918 local subnets
+    assert!(after.sites.contains_key("10.0.0.0/8"));
+    assert!(after.sites.contains_key("172.16.0.0/12"));
+    assert!(after.sites.contains_key("192.168.0.0/16"));
+    assert_eq!(backend.protected_servers_hash().unwrap(), pre_srv_hash);
+
+    // Snapshot & raw restore test
+    let raw_snap = backend.snapshot_raw_settings().unwrap();
+    backend
+        .write_and_verify_routing_state(
+            &RoutingState {
+                sites: BTreeMap::new(),
+                mode: Some(2),
+                enabled: Some(false),
+            },
+            &pre_srv_hash,
+        )
+        .unwrap();
+    backend
+        .restore_raw_settings(&raw_snap, &pre_srv_hash)
+        .unwrap();
+    assert_eq!(backend.read_routing_state().unwrap(), after);
+
+    // WFP Guard config validation & real Win32 interface notification watch self-test
+    let guard_cfg = tmp.path().join("programs.txt");
+    let current_exe = std::env::current_exe().unwrap();
+    let parent_dir = current_exe.parent().unwrap();
+    fs::write(
+        &guard_cfg,
+        format!(
+            "A|AmneziaVPN\nP|{}\nD|{}\\\n",
+            current_exe.display(),
+            parent_dir.to_string_lossy().trim_end_matches('\\')
+        ),
+    )
+    .unwrap();
+    run_guard_validate_config(&guard_cfg).unwrap();
+    run_guard_self_test_watch().unwrap();
+}

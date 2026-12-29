@@ -90,15 +90,14 @@ GUI бесконечно крутил «Подключение...» и пере�
 - конкуренция при старте с отложенной пересборкой виртуальных коммутаторов Hyper-V/WSL,
   фоновыми VPN-клиентами (`Browsec`, `HappService`) и мгновенным запуском из `HKCU\...\Run`.
 
-Применённый комплекс мер на рабочей станции: отключение `appsSplitTunnelingEnabled`
-при сохранении маршрутов сайтов РФ, перенос автозапуска Amnezia в планировщик с
-координированным быстрым стартом (`windows\install-fast-startup.ps1` +
-`windows\start-amnezia-fast.ps1`, `Priority 4`, без жёсткой задержки 25 секунд:
-запуск сразу после готовности физического шлюза Ethernet, удержания приоритета над
-USB-модемом iPhone и мгновенного применения `deferred-update.json` через `-ApplyDeferred`),
-отключение `HiberbootEnabled`, расширение динамического диапазона UDP-портов и
-перевод фоновых конфликтующих VPN/прокси-служб в ручной режим с сохранением служб
-Apple/Bonjour для работы веб-камеры iPhone.
+Применённый комплекс мер (встроен в `amnezia-route-sync startup install` / `startup run`):
+отключение `appsSplitTunnelingEnabled` и перевод `AmneziaVPNSplitTunnel` в `demand`
+(обход Issue #1996) при сохранении маршрутов сайтов РФ, перенос автозапуска Amnezia в
+Планировщик с координированным быстрым стартом (`Priority 4`, 0 секунд искусственной
+задержки: старт сразу после готовности физического шлюза Ethernet, удержания приоритета
+метрики над Wi-Fi и USB-модемом iPhone и мгновенного применения `deferred-update.json`
+через встроенный `apply-deferred`), отключение `HiberbootEnabled` и расширение пула
+динамических UDP-портов (`16384..65535`).
 
 В журнале NVIDIA Overlay при запуске встречались ошибки чтения профиля DRS и
 запроса `GetFreestyleWhitelisted`. Они не определяют, работали ли фильтры в
@@ -205,15 +204,15 @@ IPv6-диагностика выполняется после восстанов
 После обновления установленной задачи проверка с задержкой на экране входа
 остается необходимой: без неё нельзя утверждать, что проблема устранена.
 
-1. Обновите проект и повторно запустите `windows\install.ps1` в PowerShell от
-   администратора, либо скачайте установщик из README. Одного скачивания новых
-   списков недостаточно: старые установленные скрипты сами не заменяют свой код.
+1. Обновите клиент и запустите `amnezia-route-sync install` в терминале от имени
+   администратора (либо запустите свежий `install-windows.bat` из Releases). Для
+   настройки координированного быстрого старта при входе в систему выполните
+   `amnezia-route-sync startup install`.
 2. Установщик остановит старую задачу, восстановит незавершённую транзакцию,
-   проверит новый скрипт и заменит установленную копию. Если список изменился и
-   Amnezia работает, применение откладывается независимо от KillSwitch.
-   Установка при этом успешна: соединение сохраняется, проверенный список записан
-   в `deferred-update.json`. Разовый `-AllowVpnReconnect` разрешает переподключение
-   только для текущего запуска; перед ним нужна независимая блокировка прямого трафика.
+   выполнит `self-test` и заменит `%LOCALAPPDATA%\AmneziaRouteSync\amnezia-route-sync.exe`.
+   Если список изменился и Amnezia работает, применение откладывается независимо от
+   KillSwitch (`deferred-update.json`). Разовый `--allow-vpn-reconnect` разрешает
+   переподключение только для текущего запуска.
 3. В `%LOCALAPPDATA%\AmneziaRouteSync\status.json` проверьте
    `effective_route_count`, `redundant_routes_removed`, `unresolved_domain_count`
    и три диапазона в `local_subnets`. На следующем неизменившемся запуске должно
@@ -225,13 +224,13 @@ IPv6-диагностика выполняется после восстанов
    заменить перезагрузку реального компьютера.
 
 Если частная сеть доступна только через Amnezia, используйте установщик с
-`-NoLocalSubnets` и настройте точные исключения LAN вручную: полные RFC1918
+`--no-local-subnets` и настройте точные исключения LAN вручную: полные RFC1918
 диапазоны иначе исключат и эту частную сеть из Amnezia.
 
 Для сводки включите логирование в Amnezia и выполните:
 
 ```powershell
-python tools/analyze_amnezia_log.py --latest-connection --state "$env:LOCALAPPDATA\AmneziaRouteSync\status.json" "$env:APPDATA\AmneziaVPN.ORG\AmneziaVPN\log\AmneziaVPN.log" "C:\ProgramData\AmneziaVPN\log\AmneziaVPN-service.log"
+amnezia-route-sync analyze-log --latest-connection --state "$env:LOCALAPPDATA\AmneziaRouteSync\status.json" "$env:APPDATA\AmneziaVPN.ORG\AmneziaVPN\log\AmneziaVPN.log" "C:\ProgramData\AmneziaVPN\log\AmneziaVPN-service.log"
 ```
 
 Ключ `--attempts` вместо `--latest-connection` разделяет попытки по событиям

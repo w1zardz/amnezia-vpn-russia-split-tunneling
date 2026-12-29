@@ -6,12 +6,12 @@
 [![Звёзды](https://img.shields.io/github/stars/w1zardz/amnezia-vpn-russia-split-tunneling?style=flat)](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/stargazers)
 [![Лицензия MIT](https://img.shields.io/github/license/w1zardz/amnezia-vpn-russia-split-tunneling?label=лицензия)](LICENSE)
 
-Готовые ежедневно обновляемые списки российских сервисов и сетей IPv4 для **раздельного туннелирования (split tunneling) в AmneziaVPN** и **AmneziaWG / WireGuard**.
+Готовые ежедневно обновляемые списки российских сервисов и сетей IPv4 + **единый нативный кроссплатформенный Rust-клиент (`amnezia-route-sync`)** для **раздельного туннелирования (split tunneling) в AmneziaVPN** и **AmneziaWG / WireGuard** на **Windows, macOS и Linux**.
 Банки, СБП, Госуслуги, Ozon, Wildberries, Avito, Яндекс, VK, RuStore и Wi-Fi Calling (VoWiFi) работают напрямую через вашего провайдера; весь остальной интернет идёт через VPN.
 
-- **71 сервис · 1570+ доменов · ~1050 проверенных сетей IPv4** — ежедневная сборка с проверкой страны, владельца ASN и защитой от утечек зарубежных CDN и публичных DNS ([manifest.json](dist/manifest.json)).
-- **Автообновление на Windows и macOS** — установка в один клик с сохранением ваших ручных правил.
-- **Android, iPhone, iPad и Linux** — компактный и быстрый IPv4-список (~1050 маршрутов), который стабильно поднимается на мобильных клиентах.
+- **72 сервиса · 1600+ доменов · ~1320 проверенных сетей IPv4** — ежедневная сборка с проверкой страны, владельца ASN и защитой от утечек зарубежных CDN и публичных DNS ([manifest.json](dist/manifest.json)).
+- **Один нативный Rust-бинарник для Windows, macOS и Linux** — установка автообновления в один клик с проверкой `SHA-256`, сохранением ваших ручных правил и нулём внешних зависимостей (не нужны Python, PowerShell-скрипты или Xcode Command Line Tools).
+- **Android, iPhone, iPad и роутеры** — компактный и быстрый IPv4-список (~1320 маршрутов), который стабильно поднимается на мобильных клиентах.
 - **Подходит для своего сервера (Self-hosted) и Amnezia Premium**, включая AmneziaWG / AmneziaWG 2.0–3.x, Xray и OpenVPN.
 
 > ⭐ **Помогло? Поставьте Star вверху страницы** — так проект найдёт больше пользователей.
@@ -24,18 +24,18 @@
 | Устройство | Скачать | Что делать |
 |---|---|---|
 | **Windows 10/11** | [**install-windows.bat**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-windows.bat) | Запустите двойным кликом → подтвердите запрос администратора. [Пошагово](docs/guide.md#-windows--в-один-клик) |
-| **macOS 14+** | [**install-macos.zip**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-macos.zip) | Распакуйте → правой кнопкой по `install-macos.command` → «Открыть». [Пошагово](docs/guide.md#-macos--в-один-клик) |
+| **macOS 14+** (Apple Silicon + Intel) | [**install-macos.zip**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-macos.zip) | Распакуйте → правой кнопкой по `install-macos.command` → «Открыть» (без Xcode CLT!). [Пошагово](docs/guide.md#-macos--в-один-клик) |
+| **Linux** (`x86_64` / `aarch64`) | [**install-linux.sh**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-linux.sh) | `curl -fsSL https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/install-linux.sh \| sh` или [ручной импорт](#ручной-импорт-json) |
 | **Android / iPhone / iPad** | [**amnezia-ru-direct-ip.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-ip.json) | [Ручной импорт за 1 минуту — 4 шага ниже](#ручной-импорт-json) |
-| **Linux / роутеры** | [**amnezia-ru-direct-ip.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-ip.json) | [Ручной импорт](#ручной-импорт-json) или [свой роутинг / ipset / AdGuard](docs/guide.md#-linux) |
 
-Установленный на компьютере скрипт проверяет список **раз в неделю (воскресенье, 12:00)**, сохраняет ваши ручные правила и **не разрывает активный туннель** — если AmneziaVPN открыта или подключена, применение откладывается до закрытия клиента.
-[Установка через Терминал/PowerShell](docs/guide.md#установка-скрипта-с-автообновлением) · [Удаление автообновления](docs/guide.md#отключение-автообновления).
+Установленный на компьютере клиент `amnezia-route-sync` проверяет список **раз в неделю (воскресенье, 12:00)**, сохраняет ваши ручные правила и **не разрывает активный туннель** — если AmneziaVPN открыта или подключена, применение откладывается до закрытия клиента.
+[Установка через CLI и прямые бинарники](docs/guide.md#установка-скрипта-с-автообновлением) · [Удаление автообновления](docs/guide.md#отключение-автообновления) · [Ядерная WFP-защита приложений на Windows](docs/app-vpn-guard.md).
 
 <details>
 <summary>Подробности безопасности установщика (приложения без VPN и домашние SMB-шары)</summary>
 
-- **Закрытие приложений перед обновлением:** перед реальным применением нового списка скрипт штатно закрывает **Claude и ChatGPT** (чтобы исключить их выход без туннеля во время переподключения); если закрыть их не удалось, применение отменяется. После обновления эти приложения не запускаются автоматически; **Claude CLI** завершайте вручную. Подробнее: [приватность и ограничения](docs/ip-privacy.md).
-- **Общие папки в домашней сети (SMB):** если ПК и Mac подключены к одному серверу Amnezia, SMB multichannel выбирает адаптер туннеля (Windows объявляет его как 100 Гбит/с), из-за чего копирование по локальной сети падает до ~1 МБ/с через VPN-сервер. Установщик отключает SMB multichannel (Windows: сервер и клиент SMB; macOS: `~/Library/Preferences/nsmb.conf` без `sudo`), а удаление возвращает прежние настройки. Уже подключённые сетевые диски нужно переподключить.
+- **Закрытие приложений перед обновлением:** перед реальным применением нового списка клиент штатно закрывает **Claude и ChatGPT/Codex** (чтобы исключить их выход без туннеля во время переподключения); если закрыть их не удалось, применение откладывается. После обновления эти приложения не запускаются автоматически; **Claude CLI** завершайте вручную. Подробнее: [приватность и ограничения](docs/ip-privacy.md) и [WFP-защита приложений](docs/app-vpn-guard.md).
+- **Общие папки в домашней сети (SMB):** если ПК и Mac подключены к одному серверу Amnezia, SMB multichannel выбирает адаптер туннеля (Windows объявляет его как 100 Гбит/с), из-за чего копирование по локальной сети падает до ~1 МБ/с через VPN-сервер. Установщик отключает SMB multichannel (Windows: сервер и клиент SMB; macOS: `~/Library/Preferences/nsmb.conf` без `sudo`), а удаление (`amnezia-route-sync uninstall`) возвращает прежние настройки. Уже подключённые сетевые диски нужно переподключить.
 
 </details>
 
@@ -47,7 +47,7 @@ https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/do
 https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-lite.json
 ```
 
-> 💡 **Почему для ручного импорта лучше `amnezia-ru-direct-ip.json`:** клиент AmneziaVPN не резолвит домены при импорте JSON, а чистый список из ~1050 IPv4-подсетей работает стабильно на всех платформах (включая Android и iOS), не перегружая таблицу маршрутов мобильного туннеля. В доменном файле `amnezia-ru-direct.json` мы также заранее заполняем свежие IPv4-адреса в полях `ips`/`ip`.
+> 💡 **Почему для ручного импорта лучше `amnezia-ru-direct-ip.json`:** клиент AmneziaVPN не резолвит домены при импорте JSON, а чистый список из ~1320 IPv4-подсетей работает стабильно на всех платформах (включая Android и iOS), не перегружая таблицу маршрутов мобильного туннеля. В доменном файле `amnezia-ru-direct.json` мы также заранее заполняем свежие IPv4-адреса в полях `ips`/`ip`.
 
 ## 🚀 Зачем это нужно
 
@@ -97,7 +97,7 @@ https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/do
 
 ## 📦 Что внутри
 
-В каталоге **14 категорий** и **71 проверенный сервис** (подробный состав с точными числами — в [описании последнего релиза](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest) и папке [data/services/](data/services/)):
+В каталоге **14 категорий** и **72 проверенных сервиса** (подробный состав с точными числами — в [описании последнего релиза](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest) и папке [data/services/](data/services/)):
 
 | Категория | Что покрыто |
 |---|---|
@@ -117,48 +117,51 @@ https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/do
 
 | Преимущество | Как это работает |
 |---|---|
-| **Автообновление на Windows и macOS** | Не нужно вручную перекачивать JSON каждый месяц: установщики сами держат список свежим и **сохраняют ваши личные правила** |
+| **Один нативный Rust-клиент (Windows / macOS / Linux)** | Единый быстрый бинарник без Python, PowerShell-скриптов и Xcode CLT: сам держит список свежим, проверяет `SHA-256` и **сохраняет ваши личные правила** |
 | **Чистые проверенные RU-подсети** | Проверяем страну и владельца ASN, автотесты в CI гарантируют, что в список **не попадают `1.1.1.1`, `8.8.8.8`, Vercel, Telegram и зарубежные CDN** — зарубежные сервисы не ломаются |
-| **Без мусора и зависаний клиента** | Отсекаем `.in-addr.arpa`/локальные зоны и держим компактный объём маршрутов (потолок сборки — до 1450 маршрутов, сейчас ~1050), плюс есть `lite` для слабых устройств |
+| **Без мусора и зависаний клиента** | Отсекаем `.in-addr.arpa`/локальные зоны и держим компактный объём маршрутов (потолок сборки — до 1450 маршрутов), плюс есть `lite` для слабых устройств |
 | **Точный DNS-снимок из РФ** | Резолв через Yandex DoT и EDNS Client Subnet с российскими подсетями, чтобы балансировщики отдавали именно российские IP, а не зарубежные |
 | **Не только AmneziaVPN** | Готовые сборки для **AmneziaWG / WireGuard (`AllowedIPs`)**, **Happ**, **Xray / sing-box / AdGuard / роутеров** |
-| **Открыто и проверяемо** | Лицензия MIT, исходный каталог [data/services/](data/services/), контрольные суммы SHA-256 и 90+ автотестов в GitHub Actions |
+| **Открыто и проверяемо** | Лицензия MIT, исходный каталог [data/services/](data/services/), чистый Rust-код [src/](src/), контрольные суммы `SHA256SUMS` и кроссплатформенные автотесты в GitHub Actions |
 
-## 🧰 Все файлы и клиенты
+## 🧰 Все файлы и нативные бинарники
 
-| Файл | Назначение |
+| Файл из Releases | Назначение |
 |---|---|
-| [**amnezia-ru-direct-ip.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-ip.json) | Только проверенные сети IPv4 (~1050) — лучший выбор для **Android, iPhone, iPad, macOS и Linux** |
-| [**amnezia-ru-direct.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct.json) | Полный список: домены с заполненными IPv4 + сети; источник Windows-скрипта |
+| [**amnezia-ru-direct-ip.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-ip.json) | Только проверенные сети IPv4 (~1320) — лучший выбор для **Android, iPhone, iPad, macOS и Linux** |
+| [**amnezia-ru-direct.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct.json) | Полный список: домены с заполненными IPv4 + сети; источник Windows-клиента |
 | [**amnezia-ru-direct-lite.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-ru-direct-lite.json) | Облегчённый список только ключевых сервисов для слабых устройств |
 | [**wg-allowed-ips.txt**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/wg-allowed-ips.txt) | Готовая строка `AllowedIPs` (весь IPv4 минус RU и LAN) для конфига WireGuard / AmneziaWG; [инструкция](docs/guide.md#-клиент-не-умеет-split-tunneling--правим-allowedips) |
 | [**happ-ru-direct.json**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/happ-ru-direct.json) | Фрагмент routing-профиля Happ; [как использовать](docs/guide.md#-happ-xray-роутеры) |
 | [**ru-direct-domains.txt**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/ru-direct-domains.txt) | Домены построчно: Xray, sing-box, AdGuard Home, dnsmasq |
 | [**ru-direct-ipv4.txt**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/ru-direct-ipv4.txt) | Сети IPv4 в CIDR построчно: роутеры, OpenWrt, Keenetic, ipset |
+| [**amnezia-route-sync-windows-x86_64.exe**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-route-sync-windows-x86_64.exe) | Нативный клиент и WFP-защитник для Windows 10/11 (`x86_64`) |
+| [**amnezia-route-sync-macos-universal**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-route-sync-macos-universal) | Универсальный нативный клиент для macOS 14+ (`arm64` + `x86_64`) |
+| [**amnezia-route-sync-linux-x86_64**](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/amnezia-route-sync-linux-x86_64) | Статический `musl`-бинарник для Linux (`x86_64`, также есть `aarch64`) |
 
-Полные счётчики и контрольные суммы SHA-256 — в [dist/manifest.json](dist/manifest.json).
+Полные счётчики и контрольные суммы SHA-256 — в [dist/manifest.json](dist/manifest.json) и `SHA256SUMS` релиза.
 
 <a id="совместимость"></a>
 
 ## ❓ Частые вопросы
 
 **Нужна ли подписка Amnezia Premium?**
-Для своего сервера (Self-hosted) — нет. Подключение Amnezia Premium поддерживается. Подключение **Amnezia Free** не поддерживает раздельное туннелирование по IP (скрипт и JSON это ограничение не снимают).
+Для своего сервера (Self-hosted) — нет. Подключение Amnezia Premium поддерживается. Подключение **Amnezia Free** не поддерживает раздельное туннелирование по IP (клиент и JSON это ограничение не снимают).
 
 **Это работает с AmneziaWG (включая 2.0 / 3.x)?**
-С протоколом AmneziaWG внутри клиента AmneziaVPN — да. Отдельное приложение AmneziaWG скрипты не настраивают, но для его конфига в релизе есть готовая строка [`wg-allowed-ips.txt`](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/wg-allowed-ips.txt).
+С протоколом AmneziaWG внутри клиента AmneziaVPN — да. Отдельное приложение AmneziaWG автообновлятор не настраивает, но для его конфига в релизе есть готовая строка [`wg-allowed-ips.txt`](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/wg-allowed-ips.txt).
 
 **Если сайт всё ещё открывается через VPN?**
 Проверьте: (1) выбран ли режим «Адреса из списка **НЕ** должны использовать VPN», (2) включён ли тумблер раздельного туннелирования, (3) переподключили ли VPN после импорта. Если сайт всё равно идёт в туннель — откройте [Issue](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/issues/new) с доменом, ОС и версией клиента. [Подробная диагностика](docs/guide.md#почему-не-работает-раздельное-туннелирование-в-amnezia).
 
 **Что с IPv6 и защитой IP?**
-AmneziaVPN поддерживает раздельное туннелирование только по IPv4. [Что делать при IPv6](docs/guide.md#у-меня-есть-ipv6--российские-сайты-тормозят-или-не-грузится-оплата-что-делать) · [KillSwitch на Windows](docs/windows-killswitch.md) · [Защита IP](docs/ip-privacy.md).
+AmneziaVPN поддерживает раздельное туннелирование только по IPv4. [Что делать при IPv6](docs/guide.md#у-меня-есть-ipv6--российские-сайты-тормозят-или-не-грузится-оплата-что-делать) · [KillSwitch на Windows](docs/windows-killswitch.md) · [Защита IP](docs/ip-privacy.md) · [WFP-защита приложений](docs/app-vpn-guard.md).
 
 ## 🤝 Помочь проекту
 
 - **Поставьте ⭐ Star**, если список пригодился — это главная поддержка проекта.
 - **Нет нужного российского сайта или что-то не открывается?** [Создайте Issue](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/issues/new): укажите ОС, версию AmneziaVPN, режим и домен. **Не прикладывайте VPN-ключи, конфиги или личные IP.**
-- **Хотите добавить сервис через PR?** [Формат каталога и команды сборки](docs/guide.md#свои-домены-и-сети). Вопросы и идеи — в [Discussions](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/discussions).
+- **Хотите добавить сервис или собрать из исходников?** Сборка всего проекта одной командой `cargo build --release`; [формат каталога и CLI-команды](docs/guide.md#свои-домены-и-сети). Вопросы и идеи — в [Discussions](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/discussions).
 
 [Объявление и памятка](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/discussions/4) · [Подробная инструкция и FAQ](docs/guide.md) · [Источники данных](NOTICE.md) · [Сообщить об уязвимости](SECURITY.md) · [Лицензия MIT](LICENSE).
 
@@ -171,6 +174,6 @@ AmneziaVPN поддерживает раздельное туннелирова�
 <a id="macos--полностью-автоматически"></a>
 <a id="-macos--в-один-клик"></a>
 
-**Старые ссылки на разделы:** [Windows](docs/guide.md#windows--полностью-автоматически) · [macOS](docs/guide.md#macos--полностью-автоматически) · [Удаление](docs/guide.md#отключение-автообновления) · [Установка macOS](docs/guide.md#-macos--в-один-клик).
+**Ссылки на разделы:** [Windows](docs/guide.md#windows--полностью-автоматически) · [macOS](docs/guide.md#macos--полностью-автоматически) · [Linux](docs/guide.md#-linux) · [Удаление](docs/guide.md#отключение-автообновления).
 
-<sub>Теги поиска: Amnezia VPN раздельное туннелирование, split tunneling Amnezia, список российских сайтов для VPN, исключения VPN Россия, AmneziaWG 2.0 / 3.0 AllowedIPs, Сбербанк и Госуслуги через VPN, Wi-Fi Calling VoWiFi через VPN, Happ / Xray / OpenWrt / Keenetic RU direct.</sub>
+<sub>Теги поиска: Amnezia VPN раздельное туннелирование, split tunneling Amnezia, список российских сайтов для VPN, исключения VPN Россия, AmneziaWG 2.0 / 3.0 AllowedIPs, Сбербанк и Госуслуги через VPN, Wi-Fi Calling VoWiFi через VPN, Happ / Xray / OpenWrt / Keenetic RU direct, Rust VPN split tunneling.</sub>
