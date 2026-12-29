@@ -732,6 +732,52 @@ fn rfc1035_dns_parser_and_domain_resolution_snapshots() {
         (0, vec!["95.213.1.1".to_string()])
     );
 
+    // Out-of-order Answer section: A record appears BEFORE the CNAME pointing to it
+    let mut ooo_pkt = Vec::new();
+    for h in [0x4321u16, 0x8180, 1, 3, 0, 0] {
+        ooo_pkt.extend_from_slice(&h.to_be_bytes());
+    }
+    ooo_pkt.extend_from_slice(question);
+    // Answer 1: A cdn.example.ru -> 95.213.2.2
+    ooo_pkt.extend_from_slice(b"\x03cdn\x07example\x02ru\x00");
+    ooo_pkt.extend_from_slice(&1u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&1u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&60u32.to_be_bytes());
+    ooo_pkt.extend_from_slice(&4u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&[95, 213, 2, 2]);
+    // Answer 2: CNAME www.example.ru -> cdn.example.ru
+    let cname_full = b"\x03cdn\x07example\x02ru\x00";
+    ooo_pkt.extend_from_slice(b"\xc0\x0c");
+    ooo_pkt.extend_from_slice(&5u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&1u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&60u32.to_be_bytes());
+    ooo_pkt.extend_from_slice(&(cname_full.len() as u16).to_be_bytes());
+    ooo_pkt.extend_from_slice(cname_full);
+    // Answer 3: unrelated A evil.ru -> 8.8.4.4 (still ignored!)
+    ooo_pkt.extend_from_slice(b"\x04evil\x02ru\x00");
+    ooo_pkt.extend_from_slice(&1u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&1u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&60u32.to_be_bytes());
+    ooo_pkt.extend_from_slice(&4u16.to_be_bytes());
+    ooo_pkt.extend_from_slice(&[8, 8, 4, 4]);
+    assert_eq!(
+        parse_dns_response(&ooo_pkt, 0x4321, "www.example.ru").unwrap(),
+        (0, vec!["95.213.2.2".to_string()])
+    );
+
+    // Overlong >253-char domain name in build_query must fail with Malformed
+    let long_domain = format!(
+        "{}.{}.{}.{}.example.ru",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(63)
+    );
+    assert!(matches!(
+        build_query(&long_domain, 1),
+        Err(DnsPacketError::Malformed(_))
+    ));
+
     // NXDOMAIN, ID mismatch, TC truncation, and self-pointer loop
     let q2 = &build_query("example.ru", 7).unwrap()[12..];
     let make_hdr = |id: u16, flags: u16, an: u16| -> Vec<u8> {

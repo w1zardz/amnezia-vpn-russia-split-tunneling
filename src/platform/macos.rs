@@ -1329,8 +1329,23 @@ pub fn run_smb_restore() -> Result<()> {
 
 pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     let backend = MacosBackend;
+    let mut normalized_opts = sync_opts.clone();
+    if let Some(ref src) = normalized_opts.source {
+        if src.contains(['\r', '\n']) {
+            return Err(AppError::Update(
+                "Источник не должен содержать переносы строк.".to_string(),
+            ));
+        }
+        if !src.to_ascii_lowercase().starts_with("https://") {
+            let abs = Path::new(src)
+                .canonicalize()
+                .map_err(|_| AppError::Update(format!("Не найден локальный источник: {src}")))?;
+            normalized_opts.source = Some(abs.to_string_lossy().into_owned());
+        }
+    }
+
     backend.verify_app_installed()?;
-    run_self_test(sync_opts.source.as_deref())?;
+    run_self_test(normalized_opts.source.as_deref())?;
 
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1345,7 +1360,7 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     let gui_domain = format!("gui/{uid}");
     let service_target = format!("{gui_domain}/io.github.amnezia-route-sync");
 
-    let mut dry_opts = sync_opts.clone();
+    let mut dry_opts = normalized_opts.clone();
     dry_opts.dry_run = true;
     dry_opts.allow_vpn_reconnect = false;
     run_sync(&backend, &dry_opts)?;
@@ -1378,16 +1393,16 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     let _ = fs::remove_file(install_dir.join("set-amnezia-routes"));
 
     let mut sync_args = Vec::new();
-    if sync_opts.lite {
+    if normalized_opts.lite {
         sync_args.push("--lite".to_string());
     }
-    if sync_opts.replace_all {
+    if normalized_opts.replace_all {
         sync_args.push("--replace-all".to_string());
     }
-    if sync_opts.with_domains {
+    if normalized_opts.with_domains {
         sync_args.push("--with-domains".to_string());
     }
-    if let Some(ref src) = sync_opts.source {
+    if let Some(ref src) = normalized_opts.source {
         sync_args.push("--source".to_string());
         sync_args.push(src.clone());
     }
@@ -1417,7 +1432,7 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
         .output();
 
     // Синхронное первичное применение
-    run_sync(&backend, sync_opts)?;
+    run_sync(&backend, &normalized_opts)?;
 
     if let Err(e) = run_smb_disable() {
         eprintln!("ПРЕДУПРЕЖДЕНИЕ: SMB multichannel не изменён: {e}");

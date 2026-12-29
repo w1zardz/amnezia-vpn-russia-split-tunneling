@@ -216,8 +216,14 @@ pub fn assert_qt_codec() -> Result<()> {
         ));
     }
 
-    // Linux INI round-trip
+    // Linux INI round-trip + защита от склейки `\0` с цифрами в восьмеричный escape Qt 6 (`StOctEscape`).
     let ini_encoded = encode_linux_ini_variant(&manual_fixture)?;
+    if ini_encoded.contains("\\02") || ini_encoded.contains("\\01") || ini_encoded.contains("\\00")
+    {
+        return Err(AppError::Update(
+            "Qt INI @Variant encoder emitted ambiguous octal sequence after \\0".to_string(),
+        ));
+    }
     let ini_decoded = decode_linux_ini_variant(&ini_encoded)?;
     if ini_decoded != manual_fixture {
         return Err(AppError::Update(
@@ -230,7 +236,7 @@ pub fn assert_qt_codec() -> Result<()> {
 
 // --- Linux Qt 6 QSettings IniFormat (@Variant + surgical INI patcher) --------
 
-/// Экранирует `@Variant(...)` по правилам `QSettingsPrivate::iniEscapedString` (Qt 6 `qsettings.cpp`).
+/// Экранирует `@Variant(...)` 1-в-1 по правилам `QSettingsPrivate::iniEscapedString` (Qt 6 `qsettings.cpp`).
 pub fn encode_linux_ini_variant(map: &BTreeMap<String, Vec<String>>) -> Result<String> {
     let stream = encode_qvariant_map_stream(map)?;
     let mut raw = Vec::with_capacity(stream.len() + 10);
@@ -247,57 +253,35 @@ pub fn encode_linux_ini_variant(map: &BTreeMap<String, Vec<String>>) -> Result<S
         escaped.push('"');
     }
 
-    let mut prev_was_hex_escape = false;
+    let mut escape_next_if_digit = false;
     for &b in &raw {
+        if escape_next_if_digit && b.is_ascii_hexdigit() {
+            escaped.push_str(&format!("\\x{b:x}"));
+            continue;
+        }
+        escape_next_if_digit = false;
+
         match b {
             0x00 => {
                 escaped.push_str("\\0");
-                prev_was_hex_escape = false;
+                // КРИТИЧНО: в Qt 6 `iniUnescapedStringList` `\0` запускает `StOctEscape` (`0..7`),
+                // поэтому любая следующая hex-цифра обязана экранироваться как `\x..`!
+                escape_next_if_digit = true;
             }
-            0x07 => {
-                escaped.push_str("\\a");
-                prev_was_hex_escape = false;
-            }
-            0x08 => {
-                escaped.push_str("\\b");
-                prev_was_hex_escape = false;
-            }
-            0x09 => {
-                escaped.push_str("\\t");
-                prev_was_hex_escape = false;
-            }
-            0x0A => {
-                escaped.push_str("\\n");
-                prev_was_hex_escape = false;
-            }
-            0x0B => {
-                escaped.push_str("\\v");
-                prev_was_hex_escape = false;
-            }
-            0x0C => {
-                escaped.push_str("\\f");
-                prev_was_hex_escape = false;
-            }
-            0x0D => {
-                escaped.push_str("\\r");
-                prev_was_hex_escape = false;
-            }
-            b'"' => {
-                escaped.push_str("\\\"");
-                prev_was_hex_escape = false;
-            }
-            b'\\' => {
-                escaped.push_str("\\\\");
-                prev_was_hex_escape = false;
-            }
-            _ if !(0x20..0x7F).contains(&b) || (prev_was_hex_escape && b.is_ascii_hexdigit()) => {
+            0x07 => escaped.push_str("\\a"),
+            0x08 => escaped.push_str("\\b"),
+            0x09 => escaped.push_str("\\t"),
+            0x0A => escaped.push_str("\\n"),
+            0x0B => escaped.push_str("\\v"),
+            0x0C => escaped.push_str("\\f"),
+            0x0D => escaped.push_str("\\r"),
+            b'"' => escaped.push_str("\\\""),
+            b'\\' => escaped.push_str("\\\\"),
+            _ if !(0x20..0x7F).contains(&b) => {
                 escaped.push_str(&format!("\\x{b:x}"));
-                prev_was_hex_escape = true;
+                escape_next_if_digit = true;
             }
-            _ => {
-                escaped.push(b as char);
-                prev_was_hex_escape = false;
-            }
+            _ => escaped.push(b as char),
         }
     }
 
@@ -307,94 +291,147 @@ pub fn encode_linux_ini_variant(map: &BTreeMap<String, Vec<String>>) -> Result<S
     Ok(escaped)
 }
 
+/// Декодирует строку `@Variant(...)` по автомату `QSettingsPrivate::iniUnescapedStringList`
+/// + `QSettingsPrivate::stringToVariant` (Qt 6 `qsettings.cpp`).
 pub fn decode_linux_ini_variant(raw_value: &str) -> Result<BTreeMap<String, Vec<String>>> {
-    let trimmed = raw_value.trim();
-    if trimmed.is_empty() {
+    let bytes = raw_value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
         return Ok(BTreeMap::new());
     }
-    let inner_text = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
 
-    let bytes_src = inner_text.as_bytes();
-    let mut unescaped = Vec::with_capacity(bytes_src.len());
-    let mut i = 0usize;
-    while i < bytes_src.len() {
-        let ch = bytes_src[i];
-        if ch != b'\\' || i + 1 >= bytes_src.len() {
-            unescaped.push(ch);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        match bytes_src[i] {
-            b'0' => {
-                unescaped.push(0x00);
+    let mut unescaped: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut in_quoted_string = false;
+    let mut current_value_is_quoted = false;
+    let mut chop_limit = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
                 i += 1;
-            }
-            b'a' => {
-                unescaped.push(0x07);
+                if i >= bytes.len() {
+                    break;
+                }
+                let ch = bytes[i];
                 i += 1;
-            }
-            b'b' => {
-                unescaped.push(0x08);
-                i += 1;
-            }
-            b't' => {
-                unescaped.push(0x09);
-                i += 1;
-            }
-            b'n' => {
-                unescaped.push(0x0A);
-                i += 1;
-            }
-            b'v' => {
-                unescaped.push(0x0B);
-                i += 1;
-            }
-            b'f' => {
-                unescaped.push(0x0C);
-                i += 1;
-            }
-            b'r' => {
-                unescaped.push(0x0D);
-                i += 1;
+                let mapped = match ch {
+                    b'a' => Some(0x07u8),
+                    b'b' => Some(0x08u8),
+                    b'f' => Some(0x0Cu8),
+                    b'n' => Some(0x0Au8),
+                    b'r' => Some(0x0Du8),
+                    b't' => Some(0x09u8),
+                    b'v' => Some(0x0Bu8),
+                    b'"' => Some(b'"'),
+                    b'?' => Some(b'?'),
+                    b'\'' => Some(b'\''),
+                    b'\\' => Some(b'\\'),
+                    _ => None,
+                };
+                if let Some(code) = mapped {
+                    unescaped.push(code);
+                    chop_limit = unescaped.len();
+                    continue;
+                }
+
+                if ch == b'x' {
+                    let start = i;
+                    let mut escape_val: u32 = 0;
+                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                        let digit = match bytes[i] {
+                            b'0'..=b'9' => (bytes[i] - b'0') as u32,
+                            b'a'..=b'f' => (bytes[i] - b'a' + 10) as u32,
+                            b'A'..=b'F' => (bytes[i] - b'A' + 10) as u32,
+                            _ => unreachable!(),
+                        };
+                        escape_val = escape_val.saturating_mul(16).saturating_add(digit);
+                        i += 1;
+                    }
+                    if i == start || escape_val > 255 {
+                        return Err(AppError::Update(
+                            "Invalid \\x escape in Qt INI @Variant".to_string(),
+                        ));
+                    }
+                    unescaped.push(escape_val as u8);
+                    chop_limit = unescaped.len();
+                } else if matches!(ch, b'0'..=b'7') {
+                    let mut escape_val: u32 = (ch - b'0') as u32;
+                    while i < bytes.len() && matches!(bytes[i], b'0'..=b'7') {
+                        escape_val = escape_val
+                            .saturating_mul(8)
+                            .saturating_add((bytes[i] - b'0') as u32);
+                        i += 1;
+                    }
+                    if escape_val > 255 {
+                        return Err(AppError::Update(
+                            "Invalid octal escape in Qt INI @Variant".to_string(),
+                        ));
+                    }
+                    unescaped.push(escape_val as u8);
+                    chop_limit = unescaped.len();
+                } else if matches!(ch, b'\n' | b'\r') {
+                    if i < bytes.len() && matches!(bytes[i], b'\n' | b'\r') && bytes[i] != ch {
+                        i += 1;
+                    }
+                    chop_limit = unescaped.len();
+                } else {
+                    // Неизвестный `\c` в Qt 6 пропускается, сдвигая chopLimit.
+                    chop_limit = unescaped.len();
+                }
             }
             b'"' => {
-                unescaped.push(b'"');
                 i += 1;
-            }
-            b'\\' => {
-                unescaped.push(b'\\');
-                i += 1;
-            }
-            b'x' => {
-                i += 1;
-                let start = i;
-                let mut val = 0u32;
-                while i < bytes_src.len() && bytes_src[i].is_ascii_hexdigit() {
-                    let digit = match bytes_src[i] {
-                        b'0'..=b'9' => (bytes_src[i] - b'0') as u32,
-                        b'a'..=b'f' => (bytes_src[i] - b'a' + 10) as u32,
-                        b'A'..=b'F' => (bytes_src[i] - b'A' + 10) as u32,
-                        _ => unreachable!(),
-                    };
-                    val = val.saturating_mul(16).saturating_add(digit);
-                    i += 1;
+                current_value_is_quoted = true;
+                in_quoted_string = !in_quoted_string;
+                if !in_quoted_string {
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    chop_limit = unescaped.len();
                 }
-                if i == start || val > 255 {
-                    return Err(AppError::Update(
-                        "Invalid \\x escape in Qt INI @Variant".to_string(),
-                    ));
+            }
+            b',' if !in_quoted_string => {
+                return Err(AppError::Update(
+                    "Unquoted comma in Qt INI @Variant (parsed as QStringList)".to_string(),
+                ));
+            }
+            _ => {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'\\' || b == b'"' || (!in_quoted_string && b == b',') {
+                        break;
+                    }
+                    j += 1;
                 }
-                unescaped.push(val as u8);
+                let chunk = &raw_value[i..j];
+                for ch in chunk.chars() {
+                    let cp = ch as u32;
+                    if cp > 0xFF {
+                        return Err(AppError::Update(
+                            "Non-Latin1 character in Qt INI @Variant".to_string(),
+                        ));
+                    }
+                    unescaped.push(cp as u8);
+                }
+                i = j;
             }
-            other => {
-                unescaped.push(other);
-                i += 1;
-            }
+        }
+    }
+
+    if in_quoted_string {
+        return Err(AppError::Update(
+            "Unterminated quote in Qt INI @Variant".to_string(),
+        ));
+    }
+    if !current_value_is_quoted {
+        while unescaped.len() > chop_limit
+            && matches!(unescaped.last().copied(), Some(b' ' | b'\t'))
+        {
+            unescaped.pop();
         }
     }
 
@@ -407,25 +444,48 @@ pub fn decode_linux_ini_variant(raw_value: &str) -> Result<BTreeMap<String, Vec<
     decode_qvariant_map_stream(payload)
 }
 
+fn strip_unquoted_ini_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b';' if !in_quotes => return &value[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    value
+}
+
 /// Читает ключ внутри секции `[section]` Qt INI-файла (без разрушения структуры файла).
 pub fn read_qt_ini_value(ini_text: &str, section: &str, key: &str) -> Option<String> {
     let mut current_section = "";
-    let prefix_inline = format!("{section}\\{key}");
+    let prefix_backslash = format!("{section}\\{key}");
+    let prefix_slash = format!("{section}/{key}");
     for raw_line in ini_text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current_section = &trimmed[1..trimmed.len() - 1];
+            current_section = trimmed[1..trimmed.len() - 1].trim();
             continue;
         }
         if let Some((k, v)) = raw_line.split_once('=') {
             let k_trim = k.trim();
+            let in_general =
+                current_section.is_empty() || current_section.eq_ignore_ascii_case("General");
             if (current_section == section && k_trim == key)
-                || (current_section == "General" && k_trim == prefix_inline)
+                || (in_general && (k_trim == prefix_backslash || k_trim == prefix_slash))
             {
-                return Some(v.trim_end_matches('\r').trim().to_string());
+                let clean = strip_unquoted_ini_comment(v.trim_end_matches('\r')).trim();
+                return Some(clean.to_string());
             }
         }
     }

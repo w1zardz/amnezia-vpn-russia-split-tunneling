@@ -69,10 +69,151 @@ fn qt_codec_windows_registry_and_linux_ini_roundtrips() {
     let lin_str = encode_linux_ini_variant(&map).unwrap();
     assert_eq!(decode_linux_ini_variant(&lin_str).unwrap(), map);
 
-    // Corrupt / overflowed \x hex escapes must return Err cleanly without overflow panic
+    // Corrupt / overflowed \x hex escapes, >255 octal escapes, unquoted comma, and unterminated quote must fail closed
     assert!(decode_linux_ini_variant(r#"@Variant(\x1000000000000000000001)"#).is_err());
     assert!(decode_linux_ini_variant(r#"@Variant(\xfff)"#).is_err());
     assert!(decode_linux_ini_variant(r#"@Variant(\x)"#).is_err());
+    assert!(decode_linux_ini_variant(r#"@Variant(\400)"#).is_err());
+    assert!(decode_linux_ini_variant(r#"@Variant(abc,def)"#).is_err());
+    assert!(decode_linux_ini_variant(r#""@Variant(unterminated)"#).is_err());
+
+    // Exact upstream Qt 6.8 `QSettingsPrivate::iniUnescapedStringList` (StOctEscape + StHexEscape) parity check!
+    // Verifies that real Qt 6 on Linux decodes every digit '0'..'7', '8'..'9', 'a'..'f', 'A'..'F' after UTF-16BE NUL
+    // and special count/length bytes (',' = 44, ';' = 59, '=' = 61, '"' = 34, 200 = 0xC8) byte-for-byte identically.
+    fn qt6_reference_unescape_to_latin1(ini_val: &str) -> Vec<u8> {
+        let b = ini_val.as_bytes();
+        let mut i = 0usize;
+        let mut out: Vec<u16> = Vec::new();
+        let mut in_quotes = false;
+        let mut quoted = false;
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let mut chop_limit = 0usize;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => {
+                    i += 1;
+                    if i >= b.len() {
+                        break;
+                    }
+                    let c = b[i];
+                    i += 1;
+                    let esc = match c {
+                        b'a' => Some(0x07u16),
+                        b'b' => Some(0x08),
+                        b'f' => Some(0x0C),
+                        b'n' => Some(0x0A),
+                        b'r' => Some(0x0D),
+                        b't' => Some(0x09),
+                        b'v' => Some(0x0B),
+                        b'"' => Some(b'"' as u16),
+                        b'?' => Some(b'?' as u16),
+                        b'\'' => Some(b'\'' as u16),
+                        b'\\' => Some(b'\\' as u16),
+                        _ => None,
+                    };
+                    if let Some(v) = esc {
+                        out.push(v);
+                        chop_limit = out.len();
+                        continue;
+                    }
+                    if c == b'x' && i < b.len() && b[i].is_ascii_hexdigit() {
+                        let mut v: u16 = 0;
+                        while i < b.len() && b[i].is_ascii_hexdigit() {
+                            let h = match b[i] {
+                                b'0'..=b'9' => (b[i] - b'0') as u16,
+                                b'a'..=b'f' => (b[i] - b'a' + 10) as u16,
+                                b'A'..=b'F' => (b[i] - b'A' + 10) as u16,
+                                _ => unreachable!(),
+                            };
+                            v = v.wrapping_shl(4).wrapping_add(h);
+                            i += 1;
+                        }
+                        out.push(v);
+                        chop_limit = out.len();
+                    } else if matches!(c, b'0'..=b'7') {
+                        // Upstream Qt 6 StOctEscape!
+                        let mut v: u16 = (c - b'0') as u16;
+                        while i < b.len() && matches!(b[i], b'0'..=b'7') {
+                            v = v.wrapping_shl(3).wrapping_add((b[i] - b'0') as u16);
+                            i += 1;
+                        }
+                        out.push(v);
+                        chop_limit = out.len();
+                    } else {
+                        chop_limit = out.len();
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    quoted = true;
+                    in_quotes = !in_quotes;
+                    if !in_quotes {
+                        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                        chop_limit = out.len();
+                    }
+                }
+                b',' if !in_quotes => panic!("unexpected unquoted comma in Qt 6 single QVariant"),
+                _ => {
+                    let s = &ini_val[i..];
+                    let ch = s.chars().next().unwrap();
+                    for u in ch.encode_utf16(&mut [0u16; 2]) {
+                        out.push(*u);
+                    }
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !quoted {
+            while out.len() > chop_limit && matches!(out.last().copied(), Some(0x20 | 0x09)) {
+                out.pop();
+            }
+        }
+        out.into_iter()
+            .map(|u| u8::try_from(u).expect("valid Latin-1 QChar"))
+            .collect()
+    }
+
+    let mut stress_map = map.clone();
+    // 22-char domain -> UTF-16 byte length 44 == b','; 17-char domain -> byte length 34 == b'"'
+    stress_map.insert(
+        "twenty-two-chars-a.com".to_string(),
+        vec!["7.7.7.7".to_string()],
+    );
+    stress_map.insert("seventeen-chr.com".to_string(), vec!["0.1.2.3".to_string()]);
+    stress_map.insert(
+        "FABERLIC.EXAMPLE".to_string(),
+        vec!["8.9.10.11".to_string()],
+    );
+    for idx in 0..200u32 {
+        stress_map.insert(format!("host-{idx:03}.example.ru"), Vec::new());
+    }
+    let stress_ini = encode_linux_ini_variant(&stress_map).unwrap();
+    let qt6_latin1 = qt6_reference_unescape_to_latin1(&stress_ini);
+    assert!(qt6_latin1.starts_with(b"@Variant(") && qt6_latin1.ends_with(b")"));
+    let expected_qstream = amnezia_route_sync::qt::encode_qvariant_map_stream(&stress_map).unwrap();
+    assert_eq!(
+        &qt6_latin1[9..qt6_latin1.len() - 1],
+        expected_qstream.as_slice(),
+        "Qt 6.8 iniUnescapedStringList decoded stream must match QDataStream byte-for-byte!"
+    );
+    assert_eq!(decode_linux_ini_variant(&stress_ini).unwrap(), stress_map);
+
+    // Also verify decoder accepts UTF-8 Latin-1 codepoint U+00C8 ('È') & octal escapes written by hand/Qt
+    let utf8_latin1_ini = stress_ini.replace("\\xc8", "\u{00c8}");
+    assert_eq!(
+        decode_linux_ini_variant(&utf8_latin1_ini).unwrap(),
+        stress_map
+    );
+
+    // Inline `;` comments and `[general]` fallback in read_qt_ini_value
+    let inline_comment_ini = "[general]\nConf/routeMode=2 ; inline comment\nConf\\sitesSplitTunnelingEnabled=true ; comment\n";
+    let parsed_inline = parse_linux_conf_routing_state(inline_comment_ini).unwrap();
+    assert_eq!(parsed_inline.mode, Some(2));
+    assert_eq!(parsed_inline.enabled, Some(true));
 
     // Surgical Linux AmneziaVPN.conf patching preserves [Servers] byte-for-byte
     let original_ini = "\
@@ -950,11 +1091,22 @@ fn cross_platform_nsmb_launchd_systemd_rtmp_watch_and_bootstrap() {
             .unwrap()
             .contains(&dummy_sha_b)
     );
-    assert!(
-        fs::read_to_string(out_boot.join("install-linux.sh"))
-            .unwrap()
-            .contains(&dummy_sha_c)
+    let lin_sh = fs::read_to_string(out_boot.join("install-linux.sh")).unwrap();
+    assert!(lin_sh.contains(&dummy_sha_c));
+    assert!(lin_sh.contains("wget -q --https-only"));
+
+    // Systemd ExecStart specifier (`%40` -> `%%40`) and `$` (`$$`) escaping
+    let unit_escaped = render_linux_systemd_service(
+        "/usr/local/bin/amnezia-route-sync",
+        &[
+            "--source".to_string(),
+            "https://example.test/list_by_%40author.json".to_string(),
+            "--state-dir".to_string(),
+            "/tmp/dir with $dollar".to_string(),
+        ],
     );
+    assert!(unit_escaped.contains("https://example.test/list_by_%%40author.json"));
+    assert!(unit_escaped.contains("\"/tmp/dir with $$dollar\""));
 
     let repo_dist_full = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("dist")

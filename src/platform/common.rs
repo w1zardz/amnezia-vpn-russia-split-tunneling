@@ -180,15 +180,36 @@ pub fn build_macos_launch_agent_plist(
 
 // --- Linux systemd user units & AmneziaVPN.conf INI --------------------------
 
-pub fn render_linux_systemd_service(binary_path: &str, extra_args: &[String]) -> String {
-    let mut exec = format!("\"{binary_path}\" sync");
-    for arg in extra_args {
-        if arg.contains(' ') {
-            exec.push_str(&format!(" \"{arg}\""));
-        } else {
-            exec.push(' ');
-            exec.push_str(arg);
+fn systemd_escape_inner(arg: &str) -> String {
+    let mut escaped = String::with_capacity(arg.len() + 8);
+    for ch in arg.chars() {
+        match ch {
+            '%' => escaped.push_str("%%"),
+            '$' => escaped.push_str("$$"),
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            _ => escaped.push(ch),
         }
+    }
+    escaped
+}
+
+fn systemd_quote_arg(arg: &str) -> String {
+    let escaped = systemd_escape_inner(arg);
+    if arg.is_empty()
+        || arg.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | ';'))
+    {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
+pub fn render_linux_systemd_service(binary_path: &str, extra_args: &[String]) -> String {
+    let mut exec = format!("\"{}\" sync", systemd_escape_inner(binary_path));
+    for arg in extra_args {
+        exec.push(' ');
+        exec.push_str(&systemd_quote_arg(arg));
     }
     format!(
         "[Unit]\n\

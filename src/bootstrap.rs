@@ -81,6 +81,7 @@ pub fn render_windows_bat(repo: &str, sha256_win: &str, action: &str) -> String 
         },
         "set \"WORK=%TEMP%\\amnezia-route-sync-%RANDOM%-%RANDOM%\"",
         "if not exist \"%WORK%\" mkdir \"%WORK%\"",
+        "if errorlevel 1 goto failed",
         "set \"TARGET_BIN=%WORK%\\amnezia-route-sync.exe\"",
         "echo Скачиваю нативный клиент amnezia-route-sync с GitHub...",
         "curl.exe -fsSL --proto \"=https\" --tlsv1.2 \"%BIN_URL%\" -o \"%TARGET_BIN%\"",
@@ -153,7 +154,9 @@ if [[ "{subcmd}" == "uninstall" && -x "${{LOCAL_BIN}}" ]]; then
     pause_on_exit 0
 fi
 
-WORK="$(mktemp -d "${{TMPDIR:-/tmp}}/amnezia-route-sync.XXXXXX")"
+TMP_BASE="${{TMPDIR:-/tmp}}"
+TMP_BASE="${{TMP_BASE%/}}"
+WORK="$(mktemp -d "${{TMP_BASE:-/tmp}}/amnezia-route-sync.XXXXXX")"
 TARGET_BIN="${{WORK}}/amnezia-route-sync"
 
 echo "Скачиваю нативный клиент amnezia-route-sync (universal macOS)..."
@@ -212,14 +215,23 @@ case "${{ARCH}}" in
         ;;
 esac
 
-WORK="$(mktemp -d "${{TMPDIR:-/tmp}}/amnezia-route-sync.XXXXXX")"
+TMP_BASE="${{TMPDIR:-/tmp}}"
+TMP_BASE="${{TMP_BASE%/}}"
+WORK="$(mktemp -d "${{TMP_BASE:-/tmp}}/amnezia-route-sync.XXXXXX")"
 trap 'rm -rf -- "${{WORK}}"' EXIT INT TERM
 TARGET_BIN="${{WORK}}/amnezia-route-sync"
 BIN_URL="https://github.com/{repo}/releases/latest/download/${{ASSET}}"
 
 echo "Скачиваю нативный клиент ${{ASSET}}..."
-curl -fsSL --proto '=https' --tlsv1.2 "${{BIN_URL}}" -o "${{TARGET_BIN}}"
-ACTUAL_SHA="$(sha256sum "${{TARGET_BIN}}" | awk '{{print tolower($1)}}')"
+if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=https' --tlsv1.2 "${{BIN_URL}}" -o "${{TARGET_BIN}}"
+elif command -v wget >/dev/null 2>&1; then
+    wget -q --https-only --secure-protocol=TLSv1_2 -O "${{TARGET_BIN}}" "${{BIN_URL}}"
+else
+    echo "ОШИБКА: для загрузки требуется curl или wget" >&2
+    exit 1
+fi
+ACTUAL_SHA="$(sha256sum "${{TARGET_BIN}}" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
 if [ "${{ACTUAL_SHA}}" != "${{EXPECTED_SHA}}" ]; then
     echo "ОШИБКА: контрольная сумма SHA-256 не совпала (${{ACTUAL_SHA}})" >&2
     exit 1

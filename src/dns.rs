@@ -101,7 +101,13 @@ pub fn build_query(name: &str, query_id: u16) -> std::result::Result<Vec<u8>, Dn
     packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
     packet.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
 
-    for label in name.trim_end_matches('.').split('.') {
+    let trimmed = name.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(DnsPacketError::Malformed(format!(
+            "некорректная длина имени {name:?}"
+        )));
+    }
+    for label in trimmed.split('.') {
         if label.is_empty() || label.len() > 63 || !label.is_ascii() {
             return Err(DnsPacketError::Malformed(format!(
                 "некорректная метка в {name:?}"
@@ -165,6 +171,13 @@ pub fn read_name(
         };
         labels.push(String::from_utf8_lossy(slice).to_ascii_lowercase());
         offset += len;
+        let current_len: usize =
+            labels.iter().map(String::len).sum::<usize>() + labels.len().saturating_sub(1);
+        if current_len > 253 {
+            return Err(DnsPacketError::Malformed(
+                "имя превышает максимальную длину RFC 1035 (253 байта)".to_string(),
+            ));
+        }
     }
 
     Ok((labels.join("."), end.unwrap_or(offset)))
@@ -207,9 +220,8 @@ pub fn parse_dns_response(
         }
     }
 
-    let mut chain: HashSet<String> = HashSet::new();
-    chain.insert(wanted);
-    let mut addresses = Vec::new();
+    let mut cnames: Vec<(String, String)> = Vec::new();
+    let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
 
     for _ in 0..ancount {
         let (owner, next) = read_name(payload, offset)?;
@@ -228,12 +240,12 @@ pub fn parse_dns_response(
                 "данные записи выходят за пределы пакета".to_string(),
             ));
         }
-        if rclass != CLASS_IN || !chain.contains(&owner) {
+        if rclass != CLASS_IN {
             continue;
         }
         if rtype == TYPE_CNAME {
             let (target, _) = read_name(payload, start)?;
-            chain.insert(target);
+            cnames.push((owner, target));
         } else if rtype == TYPE_A && rdlen == 4 {
             let ip = Ipv4Addr::new(
                 payload[start],
@@ -241,9 +253,30 @@ pub fn parse_dns_response(
                 payload[start + 2],
                 payload[start + 3],
             );
-            addresses.push(ip.to_string());
+            a_records.push((owner, ip));
         }
     }
+
+    let mut chain: HashSet<String> = HashSet::new();
+    chain.insert(wanted);
+    loop {
+        let mut expanded = false;
+        for (owner, target) in &cnames {
+            if chain.contains(owner) && !chain.contains(target) {
+                chain.insert(target.clone());
+                expanded = true;
+            }
+        }
+        if !expanded {
+            break;
+        }
+    }
+
+    let addresses: Vec<String> = a_records
+        .into_iter()
+        .filter(|(owner, _)| chain.contains(owner))
+        .map(|(_, ip)| ip.to_string())
+        .collect();
 
     Ok((flags & 0x000F, addresses))
 }

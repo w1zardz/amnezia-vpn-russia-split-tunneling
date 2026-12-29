@@ -32,9 +32,11 @@ pub fn atomic_write_executable(path: &Path, payload: &[u8]) -> Result<()> {
 
 fn atomic_write_with_mode(path: &Path, payload: &[u8], unix_mode: Option<u32>) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let parent_existed = parent.exists();
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    if unix_mode == Some(0o600) {
+    if !parent_existed && unix_mode == Some(0o600) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
