@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
 use crate::platform::common::{
-    SmbPatchOutcome, build_macos_launch_agent_plist, patch_nsmb_conf, unpatch_nsmb_conf,
+    SmbPatchOutcome, build_macos_launch_agent_plist, is_claude_cli_entrypoint, patch_nsmb_conf,
+    unpatch_nsmb_conf,
 };
 use crate::sync::{
     IPV6_PROBE_HOST, IPV6_PROBE_PORT, LIST_FULL_IP, LIST_LITE, MAX_REGISTRY_ENTRIES,
@@ -218,19 +219,19 @@ unsafe fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RawMacSnapshot {
+pub struct RawMacSnapshot {
     #[serde(default = "default_raw_mac_version")]
-    version: u32,
-    sites_present: bool,
-    single_string_keys: BTreeSet<String>,
-    state: RoutingState,
+    pub version: u32,
+    pub sites_present: bool,
+    pub single_string_keys: BTreeSet<String>,
+    pub state: RoutingState,
 }
 
 fn default_raw_mac_version() -> u32 {
     2
 }
 
-fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
+pub fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
     let app = cf_string(domain)?;
     let _ = unsafe {
         CFPreferencesSynchronize(app.0, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
@@ -345,11 +346,11 @@ fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
     })
 }
 
-fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
+pub fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
     Ok(cf_read_raw_snapshot(domain)?.state)
 }
 
-fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> {
+pub fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> {
     if snap.state.sites.len() > MAX_REGISTRY_ENTRIES {
         return Err(AppError::Update(format!(
             "refusing suspicious ExceptSites count: {}",
@@ -457,13 +458,22 @@ fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
+pub fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
+    let preserved_single_keys = cf_read_raw_snapshot(domain)
+        .map(|existing| {
+            existing
+                .single_string_keys
+                .into_iter()
+                .filter(|k| state.sites.get(k).is_some_and(|vals| vals.len() == 1))
+                .collect()
+        })
+        .unwrap_or_default();
     cf_write_raw_snapshot(
         domain,
         &RawMacSnapshot {
             version: 2,
             sites_present: true,
-            single_string_keys: BTreeSet::new(),
+            single_string_keys: preserved_single_keys,
             state: state.clone(),
         },
     )
@@ -570,10 +580,21 @@ fn snapshot_mac_processes() -> Result<HashMap<u32, MacProcess>> {
     Ok(map)
 }
 
-fn pid_executable_path(pid: u32) -> Result<PathBuf> {
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) only probes process existence/permissions without sending a signal.
+    unsafe { libc::kill(pid as i32, 0) == 0 || *libc::__error() == libc::EPERM }
+}
+
+pub fn pid_executable_path(pid: u32) -> Result<Option<PathBuf>> {
     let mut buf = vec![0u8; 4096];
     let rc = unsafe { proc_pidpath(pid as c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if rc <= 0 {
+        if !is_pid_alive(pid) {
+            return Ok(None);
+        }
         return Err(AppError::Update(
             "не удалось проверить executable Claude/ChatGPT; закройте клиент вручную".to_string(),
         ));
@@ -581,7 +602,7 @@ fn pid_executable_path(pid: u32) -> Result<PathBuf> {
     let slice = &buf[..rc as usize];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     let path = PathBuf::from(String::from_utf8_lossy(&slice[..end]).into_owned());
-    path.canonicalize().or(Ok(path))
+    Ok(Some(path.canonicalize().unwrap_or(path)))
 }
 
 #[repr(C)]
@@ -624,7 +645,7 @@ fn pid_start_identity(pid: u32) -> Result<(u32, u64, u64)> {
     ))
 }
 
-fn node_process_arguments(pid: u32) -> Result<Vec<String>> {
+fn node_process_arguments(pid: u32) -> Result<Option<Vec<String>>> {
     let mut mib: [c_int; 3] = [1, 49, pid as c_int]; // CTL_KERN, KERN_PROCARGS2, pid
     let mut size: usize = 0;
     let rc1 = unsafe {
@@ -637,7 +658,15 @@ fn node_process_arguments(pid: u32) -> Result<Vec<String>> {
             0,
         )
     };
-    if rc1 != 0 || size <= 4 || size > MAX_NODE_ARGUMENT_BYTES {
+    if rc1 != 0 {
+        if !is_pid_alive(pid) {
+            return Ok(None);
+        }
+        return Err(AppError::Update(
+            "не удалось проверить Node-клиент; закройте Claude CLI вручную".to_string(),
+        ));
+    }
+    if size <= 4 || size > MAX_NODE_ARGUMENT_BYTES {
         return Err(AppError::Update(
             "не удалось проверить Node-клиент; закройте Claude CLI вручную".to_string(),
         ));
@@ -653,7 +682,15 @@ fn node_process_arguments(pid: u32) -> Result<Vec<String>> {
             0,
         )
     };
-    if rc2 != 0 || size <= 4 {
+    if rc2 != 0 {
+        if !is_pid_alive(pid) {
+            return Ok(None);
+        }
+        return Err(AppError::Update(
+            "не удалось проверить Node-клиент; закройте Claude CLI вручную".to_string(),
+        ));
+    }
+    if size <= 4 {
         return Err(AppError::Update(
             "не удалось проверить Node-клиент; закройте Claude CLI вручную".to_string(),
         ));
@@ -679,11 +716,47 @@ fn node_process_arguments(pid: u32) -> Result<Vec<String>> {
         .take(argc as usize)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
-    Ok(args)
+    Ok(Some(args))
+}
+
+fn pid_working_directory(pid: u32) -> Result<Option<PathBuf>> {
+    let out = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .map_err(|_| {
+            AppError::Update(
+                "не удалось проверить путь Claude CLI; закройте его вручную".to_string(),
+            )
+        })?;
+    if !out.status.success() {
+        if !is_pid_alive(pid) {
+            return Ok(None);
+        }
+        return Err(AppError::Update(
+            "не удалось проверить путь Claude CLI; закройте его вручную".to_string(),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let paths: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .collect();
+    if paths.len() == 1 && Path::new(paths[0]).is_absolute() {
+        Ok(Some(PathBuf::from(paths[0])))
+    } else if !is_pid_alive(pid) {
+        Ok(None)
+    } else {
+        Err(AppError::Update(
+            "не удалось проверить путь Claude CLI; закройте его вручную".to_string(),
+        ))
+    }
 }
 
 fn is_node_claude_cli(pid: u32) -> Result<bool> {
-    let args = node_process_arguments(pid)?;
+    let Some(args) = node_process_arguments(pid)? else {
+        return Ok(false);
+    };
+    let mut cached_cwd: Option<Option<PathBuf>> = None;
     for arg in args.iter().skip(1) {
         if arg.starts_with('-') {
             continue;
@@ -695,7 +768,18 @@ fn is_node_claude_cli(pid: u32) -> Result<bool> {
         if fname != "cli.js" && fname != "claude" {
             continue;
         }
-        if arg.contains("@anthropic-ai/claude-code") {
+        let base_dir = if p.is_absolute() {
+            None
+        } else {
+            if cached_cwd.is_none() {
+                cached_cwd = Some(pid_working_directory(pid)?);
+            }
+            match cached_cwd.as_ref().unwrap() {
+                Some(dir) => Some(dir.as_path()),
+                None => return Ok(false),
+            }
+        };
+        if is_claude_cli_entrypoint(arg, base_dir) {
             return Ok(true);
         }
     }
@@ -1055,7 +1139,9 @@ impl PlatformBackend for MacosBackend {
             if cand_root.is_none() && !is_known_name && cmd_name != "node" {
                 continue;
             }
-            let exe = pid_executable_path(p.pid)?;
+            let Some(exe) = pid_executable_path(p.pid)? else {
+                continue;
+            };
             if let Some(root) = app_bundle_root(&exe) {
                 let bid = plist::Value::from_file(root.join("Contents").join("Info.plist"))
                     .ok()
@@ -1090,22 +1176,6 @@ impl PlatformBackend for MacosBackend {
                     "Claude CLI работает; закройте его вручную перед обновлением".to_string(),
                 ));
             }
-        }
-
-        // Проверка предков самого обновлятора
-        let mut cursor = my_pid;
-        let mut visited = HashSet::new();
-        while let Some(row) = procs.get(&cursor) {
-            if !visited.insert(cursor) {
-                break;
-            }
-            if client_pids.contains(&cursor) {
-                return Err(AppError::Update(
-                    "amnezia-route-sync запущен из Claude/ChatGPT; используйте отдельный Терминал"
-                        .to_string(),
-                ));
-            }
-            cursor = row.ppid;
         }
 
         let tracking_path = state_dir.join(CLIENT_TRACKING_FILENAME);
@@ -1149,6 +1219,25 @@ impl PlatformBackend for MacosBackend {
             if !added {
                 break;
             }
+        }
+
+        // Проверка предков самого обновлятора по полному дереву клиентов и их потомков
+        let mut cursor = my_pid;
+        let mut visited = HashSet::new();
+        while let Some(row) = procs.get(&cursor) {
+            if !visited.insert(cursor) {
+                break;
+            }
+            if tree.contains(&cursor) {
+                return Err(AppError::Update(
+                    "amnezia-route-sync запущен из Claude/ChatGPT; используйте отдельный Терминал"
+                        .to_string(),
+                ));
+            }
+            if row.ppid == 0 {
+                break;
+            }
+            cursor = row.ppid;
         }
         if !tracked.is_empty() {
             let list: Vec<TrackedMacClient> = tracked
@@ -1223,7 +1312,10 @@ impl PlatformBackend for MacosBackend {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&p.comm);
-            if cmd_name == "claude" || known_names.contains(cmd_name) {
+            if cmd_name == "claude"
+                || known_names.contains(cmd_name)
+                || (cmd_name == "node" && is_node_claude_cli(p.pid)?)
+            {
                 return Err(AppError::SessionChanged(
                     "Claude/ChatGPT запущены во время обновления; операция отменена".to_string(),
                 ));

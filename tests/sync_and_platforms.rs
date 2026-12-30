@@ -17,7 +17,7 @@ use amnezia_route_sync::error::{AppError, Result};
 use amnezia_route_sync::ipv4::Ipv4Cidr;
 use amnezia_route_sync::platform::common::{
     SMB_MARK, SmbPatchOutcome, WatchWake, apply_linux_conf_routing_state,
-    build_macos_launch_agent_plist, hash_linux_conf_servers_section,
+    build_macos_launch_agent_plist, hash_linux_conf_servers_section, is_claude_cli_entrypoint,
     parse_linux_conf_routing_state, patch_nsmb_conf, perform_rtmp_handshake,
     render_linux_systemd_service, render_linux_systemd_timer, run_interface_watch,
     unpatch_nsmb_conf, wait_for_interface_changes, wired_beats_competitors,
@@ -1668,4 +1668,145 @@ fn round4_cli_conflict_bounded_collapse_deferred_replace_all_and_prepared_plan_f
         loaded_dns.addresses.get("core.example.ru").unwrap(),
         &vec!["77.88.55.80".to_string()]
     );
+}
+
+#[test]
+fn claude_cli_entrypoint_resolves_symlinks_and_relative_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg_dir = tmp
+        .path()
+        .join("lib")
+        .join("node_modules")
+        .join("@anthropic-ai")
+        .join("claude-code");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let cli_js = pkg_dir.join("cli.js");
+    fs::write(&cli_js, "#!/usr/bin/env node\n").unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"@anthropic-ai/claude-code"}"#,
+    )
+    .unwrap();
+
+    assert!(is_claude_cli_entrypoint(&cli_js.to_string_lossy(), None));
+    assert!(!is_claude_cli_entrypoint("--inspect", Some(tmp.path())));
+
+    let other_dir = tmp.path().join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let fake_cli = other_dir.join("cli.js");
+    fs::write(&fake_cli, "console.log('not claude')\n").unwrap();
+    assert!(!is_claude_cli_entrypoint(&fake_cli.to_string_lossy(), None));
+
+    #[cfg(unix)]
+    {
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let sym = bin_dir.join("claude");
+        std::os::unix::fs::symlink("../lib/node_modules/@anthropic-ai/claude-code/cli.js", &sym)
+            .unwrap();
+        // Global npm/Homebrew symlink (e.g. /opt/homebrew/bin/claude)
+        assert!(is_claude_cli_entrypoint(&sym.to_string_lossy(), None));
+        // Relative path resolved against process cwd
+        assert!(is_claude_cli_entrypoint("bin/claude", Some(tmp.path())));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_corefoundation_preferences_and_exited_pid_isolation_test() {
+    use amnezia_route_sync::platform::macos::{
+        RawMacSnapshot, cf_read_raw_snapshot, cf_read_routing_state, cf_write_raw_snapshot,
+        cf_write_routing_state, pid_executable_path,
+    };
+
+    let domain = format!(
+        "io.github.amnezia-route-sync.test.{}.{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+
+    struct CfDomainCleanup(String);
+    impl Drop for CfDomainCleanup {
+        fn drop(&mut self) {
+            let _ = cf_write_raw_snapshot(
+                &self.0,
+                &RawMacSnapshot {
+                    version: 2,
+                    sites_present: false,
+                    single_string_keys: BTreeSet::new(),
+                    state: RoutingState {
+                        sites: BTreeMap::new(),
+                        mode: None,
+                        enabled: None,
+                    },
+                },
+            );
+            if let Some(home) = std::env::var_os("HOME") {
+                let plist_file = PathBuf::from(home)
+                    .join("Library")
+                    .join("Preferences")
+                    .join(format!("{}.plist", self.0));
+                let _ = fs::remove_file(plist_file);
+            }
+        }
+    }
+    let _cleanup = CfDomainCleanup(domain.clone());
+
+    // 1. Seed both a manual CFString key and a manual CFArray key
+    let mut seed_sites = BTreeMap::new();
+    seed_sites.insert(
+        "manual-single.example".to_string(),
+        vec!["198.51.100.10".to_string()],
+    );
+    seed_sites.insert(
+        "manual-array.example".to_string(),
+        vec!["198.51.100.20".to_string(), "198.51.100.21".to_string()],
+    );
+    let mut single_keys = BTreeSet::new();
+    single_keys.insert("manual-single.example".to_string());
+
+    let seed_raw = RawMacSnapshot {
+        version: 2,
+        sites_present: true,
+        single_string_keys: single_keys.clone(),
+        state: RoutingState {
+            sites: seed_sites.clone(),
+            mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+            enabled: Some(true),
+        },
+    };
+    cf_write_raw_snapshot(&domain, &seed_raw).unwrap();
+    assert_eq!(cf_read_raw_snapshot(&domain).unwrap(), seed_raw);
+
+    // 2. Normal cf_write_routing_state adds managed CIDR while preserving manual CFString key type
+    let mut updated_sites = seed_sites;
+    updated_sites.insert("77.88.0.0/18".to_string(), Vec::new());
+    let desired = RoutingState {
+        sites: updated_sites,
+        mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+        enabled: Some(true),
+    };
+    cf_write_routing_state(&domain, &desired).unwrap();
+    assert_eq!(cf_read_routing_state(&domain).unwrap(), desired);
+    let after_raw = cf_read_raw_snapshot(&domain).unwrap();
+    assert!(
+        after_raw
+            .single_string_keys
+            .contains("manual-single.example"),
+        "manual CFString entry must keep CFString representation in CFPreferences"
+    );
+    assert!(
+        !after_raw
+            .single_string_keys
+            .contains("manual-array.example")
+    );
+
+    // 3. Live PID returns Some(exe), exited PID returns Ok(None) instead of ESRCH error
+    let self_exe = pid_executable_path(std::process::id()).unwrap();
+    assert!(self_exe.is_some());
+
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let exited_pid = child.id();
+    let _ = child.wait().unwrap();
+    assert_eq!(pid_executable_path(exited_pid).unwrap(), None);
 }

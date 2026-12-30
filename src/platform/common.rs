@@ -407,3 +407,48 @@ pub fn wired_beats_competitors(
         .iter()
         .all(|&comp| wired_best < comp)
 }
+
+/// Проверяет аргумент запуска Node.js на принадлежность к `@anthropic-ai/claude-code`
+/// (включая глобальные симлинки npm/Homebrew вроде `/opt/homebrew/bin/claude` и относительные пути).
+pub fn is_claude_cli_entrypoint(arg: &str, base_dir: Option<&std::path::Path>) -> bool {
+    if arg.is_empty() || arg.starts_with('-') {
+        return false;
+    }
+    let p = std::path::Path::new(arg);
+    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if fname != "cli.js" && fname != "claude" {
+        return false;
+    }
+    if arg.contains("@anthropic-ai/claude-code") {
+        return true;
+    }
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(dir) = base_dir {
+        dir.join(p)
+    } else {
+        return false;
+    };
+    let Ok(resolved) = candidate.canonicalize() else {
+        return false;
+    };
+    if resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .contains("@anthropic-ai/claude-code")
+    {
+        return true;
+    }
+    if let Some(parent) = resolved.parent() {
+        if let Ok(pkg_raw) = std::fs::read_to_string(parent.join("package.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
+                if val.get("name").and_then(|v| v.as_str()) == Some("@anthropic-ai/claude-code") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

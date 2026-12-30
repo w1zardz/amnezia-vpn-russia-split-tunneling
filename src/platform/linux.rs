@@ -294,13 +294,15 @@ fn classify_privacy_client(p: &LinuxProc) -> Option<(&'static str, bool)> {
     if matches!(exe_name, "claude" | "claude-code") {
         return Some(("claude-cli", false));
     }
-    if matches!(exe_name, "node" | "nodejs")
-        && p.cmdline
+    if matches!(exe_name, "node" | "nodejs") {
+        let cwd = fs::read_link(format!("/proc/{}/cwd", p.pid)).ok();
+        if p.cmdline
             .iter()
             .skip(1)
-            .any(|arg| arg.contains("@anthropic-ai/claude-code"))
-    {
-        return Some(("claude-cli", false));
+            .any(|arg| crate::platform::common::is_claude_cli_entrypoint(arg, cwd.as_deref()))
+        {
+            return Some(("claude-cli", false));
+        }
     }
     if matches!(exe_name, "Claude" | "claude-desktop") {
         return Some(("claude-desktop", true));
