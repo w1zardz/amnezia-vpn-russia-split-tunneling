@@ -121,7 +121,7 @@ pub fn is_allowed_asn(asn: u32) -> bool {
 
 #[inline]
 pub fn is_public_asn(asn: u32) -> bool {
-    asn > 0 && !(64_496..=65_535).contains(&asn) && !(4_200_000_000..=4_294_967_294).contains(&asn)
+    asn > 0 && !(64_496..=65_551).contains(&asn) && !(4_200_000_000..=4_294_967_295).contains(&asn)
 }
 
 pub fn is_russian(asn: u32, country: &str, as_name: &str) -> bool {
@@ -410,6 +410,15 @@ pub fn normalize_hostname(value: &str, where_label: &str) -> Result<String> {
             "{where_label}: {value:?} — это IP, его место в cidrs"
         )));
     }
+    if hostname
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(AppError::Catalog(format!(
+            "{where_label}: некорректный домен {value:?}"
+        )));
+    }
     Ok(hostname)
 }
 
@@ -431,6 +440,13 @@ pub fn is_strict_ascii_hostname(value: &str) -> bool {
         return false;
     }
     if value.parse::<Ipv4Addr>().is_ok() {
+        return false;
+    }
+    if value
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| !tld.is_empty() && tld.bytes().all(|b| b.is_ascii_digit()))
+    {
         return false;
     }
     value.split('.').all(|label| {
@@ -708,6 +724,11 @@ pub fn load_external_domains(
                 "{name}: некорректный внешний домен {domain:?}"
             )));
         }
+        if trusted.contains(domain) {
+            return Err(AppError::Catalog(format!(
+                "{name}: {domain} уже покрыт каталогом"
+            )));
+        }
         let Some(meta) = meta_val.as_object() else {
             return Err(AppError::Catalog(format!(
                 "{name}: некорректный внешний домен {domain:?}"
@@ -840,7 +861,7 @@ pub fn load_external_roots(
                     "{name}: недопустимые ASN у корня {domain}"
                 )));
             };
-            if is_denied_asn(num) {
+            if num == 0 || num == u32::MAX || is_denied_asn(num) {
                 return Err(AppError::Catalog(format!(
                     "{name}: недопустимые ASN у корня {domain}"
                 )));
@@ -1009,6 +1030,11 @@ pub fn load_asn_expand(path: &Path) -> Result<BTreeMap<u32, String>> {
                 "config/asn-expand.json: некорректная запись {key:?}"
             ))
         })?;
+        if asn == 0 || asn == u32::MAX {
+            return Err(AppError::Refresh(format!(
+                "config/asn-expand.json: недопустимый зарезервированный AS{asn}"
+            )));
+        }
         if is_denied_asn(asn) {
             return Err(AppError::Refresh(format!(
                 "AS{asn} в deny-листе, разворачивать нельзя"
@@ -1056,6 +1082,13 @@ pub fn save_asn_expand(expand: &BTreeMap<u32, String>, path: &Path) -> Result<()
 pub fn run_catalog_check(root: &Path) -> Result<()> {
     let paths = RepoPaths::from_root(root);
     let services = load_catalog(&paths.services_dir)?;
+    if paths.external_file.exists() {
+        load_external_domains(&services, &paths.external_file)?;
+        load_external_roots(&services, &paths.external_file)?;
+    }
+    if paths.asn_expand_file.exists() {
+        load_asn_expand(&paths.asn_expand_file)?;
+    }
     let domains = catalog_domains(&services, &TIERS);
     let manual_cidrs: usize = services.iter().map(|s| s.cidrs.len()).sum();
     println!(

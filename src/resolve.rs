@@ -308,6 +308,17 @@ pub fn apply_resolved_snapshot(
         }
     }
 
+    if domains.len() >= 100 && !previous.is_empty() {
+        let prev_in_scope = domains.iter().filter(|d| previous.contains_key(*d)).count();
+        if prev_in_scope >= 50 && result.len() * 2 < prev_in_scope {
+            return Err(AppError::Resolve(format!(
+                "после фильтрации осталось лишь {} из {} ранее разрешённых доменов — прошлый снимок сохранён",
+                result.len(),
+                prev_in_scope
+            )));
+        }
+    }
+
     Ok((result, resolved, stale_count))
 }
 
@@ -327,7 +338,8 @@ pub fn run_resolve_domains(options: &ResolveOptions) -> Result<()> {
 
     let services = catalog::load_catalog(&paths.services_dir)?;
     let manual_networks = manual_domain_networks(&services)?;
-    let mut domains = full_list_domains(&services, &paths.external_file, options.with_external)?;
+    let all_domains = full_list_domains(&services, &paths.external_file, options.with_external)?;
+    let mut domains = all_domains.clone();
     if let Some(lim) = options.limit {
         domains.truncate(lim);
     }
@@ -379,6 +391,25 @@ pub fn run_resolve_domains(options: &ResolveOptions) -> Result<()> {
         return Ok(());
     }
 
+    let mut final_domains = result;
+    let mut final_total = domains.len();
+    if options.limit.is_some() && options.output.is_none() && !previous.is_empty() {
+        let processed: std::collections::HashSet<&str> =
+            domains.iter().map(String::as_str).collect();
+        let valid_all: std::collections::HashSet<&str> =
+            all_domains.iter().map(String::as_str).collect();
+        for (k, v) in &previous {
+            if !processed.contains(k.as_str()) && valid_all.contains(k.as_str()) {
+                final_domains.insert(k.clone(), v.clone());
+            }
+        }
+        final_total = all_domains.len();
+        println!(
+            "частичный прогон (--limit): сохранены записи нетронутых доменов из прошлого снимка (итого {})",
+            final_domains.len()
+        );
+    }
+
     #[derive(Serialize)]
     struct DomainIpsDoc {
         version: u32,
@@ -394,8 +425,8 @@ pub fn run_resolve_domains(options: &ResolveOptions) -> Result<()> {
         updated: Local::now().format("%Y-%m-%d").to_string(),
         asn_table: table_url,
         resolved,
-        total: domains.len(),
-        domains: result,
+        total: final_total,
+        domains: final_domains,
     };
     atomic_write(&output, &json_bytes(&doc)?)?;
     println!("записан {}", output.display());

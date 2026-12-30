@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -43,10 +43,24 @@ impl Default for LinuxBackend {
     }
 }
 
+fn valid_xdg_dir(var_name: &str) -> Option<PathBuf> {
+    std::env::var_os(var_name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn resolve_conf_write_path(conf_path: &Path) -> PathBuf {
+    if conf_path.exists() {
+        fs::canonicalize(conf_path).unwrap_or_else(|_| conf_path.to_path_buf())
+    } else {
+        conf_path.to_path_buf()
+    }
+}
+
 impl LinuxBackend {
     pub fn new() -> Self {
-        let config_base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
+        let config_base = valid_xdg_dir("XDG_CONFIG_HOME")
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         Self {
@@ -221,7 +235,7 @@ fn query_daemon_socket(command_json: &str) -> Option<serde_json::Value> {
             continue;
         }
         let _ = stream.flush();
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(stream.take(65_536));
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
             continue;
@@ -335,8 +349,7 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn default_state_dir(&self) -> PathBuf {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
+        valid_xdg_dir("XDG_STATE_HOME")
             .or_else(|| {
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
             })
@@ -353,8 +366,11 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn acquire_lock(&self, state_dir: &Path) -> Result<Option<Box<dyn std::any::Any>>> {
+        let existed = state_dir.exists();
         fs::create_dir_all(state_dir)?;
-        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        if !existed {
+            let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        }
         let lock_path = state_dir.join("update.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -371,27 +387,25 @@ impl PlatformBackend for LinuxBackend {
         // Дополнительный глобальный замок на сам целевой AmneziaVPN.conf, чтобы параллельные запуски
         // с разными --state-dir не конкурировали за один конфигурационный файл.
         let mut conf_lock = None;
-        if let Some(conf_parent) = self.conf_path.parent() {
+        let resolved_conf = resolve_conf_write_path(&self.conf_path);
+        if let Some(conf_parent) = resolved_conf.parent() {
             if fs::create_dir_all(conf_parent).is_ok() {
                 let mut h = Sha256::new();
-                h.update(self.conf_path.to_string_lossy().as_bytes());
+                h.update(resolved_conf.to_string_lossy().as_bytes());
                 let tag = format!("{:x}", h.finalize());
                 let global_lock_path =
                     conf_parent.join(format!(".amnezia-route-sync-{}.lock", &tag[..12]));
-                if let Ok(cf) = OpenOptions::new()
+                let cf = OpenOptions::new()
                     .create(true)
                     .truncate(false)
                     .read(true)
                     .write(true)
-                    .open(global_lock_path)
-                {
-                    let rc_conf =
-                        unsafe { libc::flock(cf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                    if rc_conf != 0 {
-                        return Ok(None);
-                    }
-                    conf_lock = Some(cf);
+                    .open(global_lock_path)?;
+                let rc_conf = unsafe { libc::flock(cf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc_conf != 0 {
+                    return Ok(None);
                 }
+                conf_lock = Some(cf);
             }
         }
 
@@ -404,10 +418,19 @@ impl PlatformBackend for LinuxBackend {
     fn verify_app_installed(&self) -> Result<String> {
         if let Some(bin) = find_amnezia_binary() {
             if let Ok(out) = Command::new(&bin).arg("--version").output() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for tok in text.split_whitespace() {
-                    if tok.starts_with("5.") {
-                        return Ok(tok.to_string());
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for tok in text.split_whitespace() {
+                        if let Some(first) = tok.chars().next() {
+                            if first.is_ascii_digit() && tok.contains('.') {
+                                if tok.starts_with("5.") {
+                                    return Ok(tok.to_string());
+                                }
+                                return Err(AppError::Update(format!(
+                                    "Поддерживается AmneziaVPN major 5, найдена версия {tok}"
+                                )));
+                            }
+                        }
                     }
                 }
             }
@@ -511,13 +534,14 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn write_and_verify_routing_state(&self, desired: &RoutingState, pre_hash: &str) -> Result<()> {
-        let existing = if self.conf_path.exists() {
-            fs::read_to_string(&self.conf_path)?
+        let target_path = resolve_conf_write_path(&self.conf_path);
+        let existing = if target_path.exists() {
+            fs::read_to_string(&target_path)?
         } else {
             String::new()
         };
         let patched = apply_linux_conf_routing_state(&existing, desired)?;
-        atomic_write_private(&self.conf_path, patched.as_bytes())?;
+        atomic_write_private(&target_path, patched.as_bytes())?;
 
         let read_back = self.read_routing_state()?;
         if &read_back != desired {
@@ -535,18 +559,21 @@ impl PlatformBackend for LinuxBackend {
 
     fn restore_raw_settings(&self, snapshot: &serde_json::Value, _pre_hash: &str) -> Result<()> {
         let current_srv_hash = self.protected_servers_hash()?;
-        let existing = if self.conf_path.exists() {
-            fs::read_to_string(&self.conf_path)?
+        let target_path = resolve_conf_write_path(&self.conf_path);
+        let existing = if target_path.exists() {
+            fs::read_to_string(&target_path)?
         } else {
             String::new()
+        };
+        let has_other_ini_content = |text: &str| -> bool {
+            crate::util::strip_utf8_bom(text).lines().any(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("[Conf]")
+            })
         };
 
         if let Ok(snap) = serde_json::from_value::<RawLinuxConfSnapshot>(snapshot.clone()) {
             if snap.version == 2 {
-                if !snap.conf_existed && current_srv_hash == hash_linux_conf_servers_section("") {
-                    let _ = fs::remove_file(&self.conf_path);
-                    return Ok(());
-                }
                 let patched = crate::qt::patch_qt_ini_section(
                     &existing,
                     "Conf",
@@ -556,7 +583,11 @@ impl PlatformBackend for LinuxBackend {
                         ("sitesSplitTunnelingEnabled", snap.split_enabled.as_deref()),
                     ],
                 );
-                atomic_write_private(&self.conf_path, patched.as_bytes())?;
+                if !snap.conf_existed && !has_other_ini_content(&patched) {
+                    crate::sync::remove_file_if_exists(&target_path)?;
+                    return Ok(());
+                }
+                atomic_write_private(&target_path, patched.as_bytes())?;
                 if self.protected_servers_hash()? != current_srv_hash {
                     return Err(AppError::Update(
                         "Rollback AmneziaVPN.conf изменил защищённую секцию [Servers]".to_string(),
@@ -569,8 +600,9 @@ impl PlatformBackend for LinuxBackend {
         // Fallback для журналов, где передан сериализованный RoutingState (previous_state) без raw_backup.
         if snapshot.get("sites").is_some() {
             let prev_state: RoutingState = serde_json::from_value(snapshot.clone())?;
-            let patched = apply_linux_conf_routing_state(&existing, &prev_state)?;
-            atomic_write_private(&self.conf_path, patched.as_bytes())?;
+            let patched =
+                crate::platform::common::restore_linux_conf_routing_state(&existing, &prev_state)?;
+            atomic_write_private(&target_path, patched.as_bytes())?;
             if self.protected_servers_hash()? != current_srv_hash {
                 return Err(AppError::Update(
                     "Rollback AmneziaVPN.conf изменил защищённую секцию [Servers]".to_string(),
@@ -581,17 +613,21 @@ impl PlatformBackend for LinuxBackend {
 
         // Совместимость со старым форматом снимка { present, content }: переносим только 3 ключа [Conf], не затирая [Servers]!
         if let Some(present) = snapshot.get("present").and_then(|v| v.as_bool()) {
-            if !present && current_srv_hash == hash_linux_conf_servers_section("") {
-                let _ = fs::remove_file(&self.conf_path);
-                return Ok(());
-            }
-            let content = snapshot
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Update("повреждён снимок AmneziaVPN.conf".to_string()))?;
-            let ex = crate::qt::read_qt_ini_value(content, "Conf", "ExceptSites");
-            let rm = crate::qt::read_qt_ini_value(content, "Conf", "routeMode");
-            let en = crate::qt::read_qt_ini_value(content, "Conf", "sitesSplitTunnelingEnabled");
+            let (ex, rm, en) = if present {
+                let content = snapshot
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        AppError::Update("повреждён снимок AmneziaVPN.conf".to_string())
+                    })?;
+                (
+                    crate::qt::read_qt_ini_value(content, "Conf", "ExceptSites"),
+                    crate::qt::read_qt_ini_value(content, "Conf", "routeMode"),
+                    crate::qt::read_qt_ini_value(content, "Conf", "sitesSplitTunnelingEnabled"),
+                )
+            } else {
+                (None, None, None)
+            };
             let patched = crate::qt::patch_qt_ini_section(
                 &existing,
                 "Conf",
@@ -601,7 +637,11 @@ impl PlatformBackend for LinuxBackend {
                     ("sitesSplitTunnelingEnabled", en.as_deref()),
                 ],
             );
-            atomic_write_private(&self.conf_path, patched.as_bytes())?;
+            if !present && !has_other_ini_content(&patched) {
+                crate::sync::remove_file_if_exists(&target_path)?;
+                return Ok(());
+            }
+            atomic_write_private(&target_path, patched.as_bytes())?;
             if self.protected_servers_hash()? != current_srv_hash {
                 return Err(AppError::Update(
                     "Rollback AmneziaVPN.conf изменил защищённую секцию [Servers]".to_string(),
@@ -963,8 +1003,7 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
 
     let bin_dir = home.join(".local").join("bin");
     let target_bin = bin_dir.join("amnezia-route-sync");
-    let systemd_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+    let systemd_dir = valid_xdg_dir("XDG_CONFIG_HOME")
         .unwrap_or_else(|| home.join(".config"))
         .join("systemd")
         .join("user");
@@ -973,7 +1012,18 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
 
     if let Some(ref custom_state) = normalized_opts.state_dir.clone() {
         fs::create_dir_all(custom_state)?;
-        normalized_opts.state_dir = Some(custom_state.canonicalize()?);
+        let abs = custom_state.canonicalize()?;
+        if abs.to_string_lossy().contains(['\r', '\n']) {
+            return Err(AppError::Update(
+                "Путь --state-dir не должен содержать переносы строк.".to_string(),
+            ));
+        }
+        normalized_opts.state_dir = Some(abs);
+    }
+    if target_bin.to_string_lossy().contains(['\r', '\n']) {
+        return Err(AppError::Update(
+            "Путь установки не должен содержать переносы строк.".to_string(),
+        ));
     }
 
     let mut dry_opts = normalized_opts.clone();
@@ -981,6 +1031,31 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     dry_opts.allow_vpn_reconnect = false;
     dry_opts.keep_clients_open = false;
     run_sync(&backend, &dry_opts)?;
+    if normalized_opts.dry_run {
+        return Ok(());
+    }
+
+    let default_state = backend.default_state_dir();
+    let effective_state = normalized_opts
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| default_state.clone());
+    crate::sync::import_repo_protected_ips_if_present(
+        normalized_opts.source.as_deref(),
+        &effective_state,
+    )?;
+    if effective_state != default_state {
+        let meta = serde_json::json!({
+            "version": 1,
+            "state_dir": effective_state.to_string_lossy(),
+        });
+        crate::util::atomic_write_private(
+            &default_state.join("install-meta.json"),
+            &crate::util::json_bytes(&meta)?,
+        )?;
+    } else {
+        let _ = crate::sync::remove_file_if_exists(&default_state.join("install-meta.json"));
+    }
 
     let current_exe = std::env::current_exe()?;
     if current_exe != target_bin {
@@ -1049,22 +1124,35 @@ pub fn run_uninstall() -> Result<()> {
         .args(["--user", "stop", "amnezia-route-sync.service"])
         .output();
 
-    let journal_path = state_dir.join(backend.journal_filename());
-    if journal_path.exists() {
-        let rec_opts = SyncOptions {
-            recover_only: true,
-            ..Default::default()
-        };
-        run_sync(&backend, &rec_opts)?;
-    }
-    if journal_path.exists() {
-        return Err(AppError::Update(
-            "Routing recovery не завершён; файлы сохранены.".to_string(),
-        ));
+    let custom_state_dir = fs::read_to_string(state_dir.join("install-meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&s)).ok())
+        .and_then(|v| {
+            v.get("state_dir")
+                .and_then(|d| d.as_str())
+                .map(PathBuf::from)
+        });
+    for dir_to_recover in [Some(state_dir.clone()), custom_state_dir]
+        .into_iter()
+        .flatten()
+    {
+        let journal_path = dir_to_recover.join(backend.journal_filename());
+        if journal_path.exists() {
+            let rec_opts = SyncOptions {
+                recover_only: true,
+                state_dir: Some(dir_to_recover.clone()),
+                ..Default::default()
+            };
+            run_sync(&backend, &rec_opts)?;
+        }
+        if journal_path.exists() {
+            return Err(AppError::Update(
+                "Routing recovery не завершён; файлы сохранены.".to_string(),
+            ));
+        }
     }
 
-    let systemd_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+    let systemd_dir = valid_xdg_dir("XDG_CONFIG_HOME")
         .unwrap_or_else(|| home.join(".config"))
         .join("systemd")
         .join("user");
@@ -1092,6 +1180,7 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         .unwrap_or_else(|| backend.default_state_dir());
     let routing = backend.read_routing_state()?;
     let managed = load_string_list(&state_dir.join(backend.managed_filename())).unwrap_or_default();
+    let manual_count = crate::sync::count_manual_entries(&routing.sites, &managed);
     let session = backend.inspect_session(-1)?;
 
     println!("Конфиг AmneziaVPN: {}", backend.conf_path.display());
@@ -1105,6 +1194,7 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         "Записей под управлением amnezia-route-sync: {}",
         managed.len()
     );
+    println!("Ручных записей пользователя (сохраняются всегда, включая --lite): {manual_count}");
     println!(
         "GUI запущена: {}; VPN-туннель активен: {}",
         session.gui_running, session.connected

@@ -2,8 +2,8 @@
   "version": 1,
   "updated": "2026-12-29",
   "asn_table": "https://iptoasn.com/data/ip2asn-v4.tsv.gz",
-  "resolved": 1505,
-  "total": 1601,
+  "resolved": 1507,
+  "total": 1603,
   "domains": {
     "100ballnik.com": [
       "185.178.208.151"
@@ -863,6 +863,9 @@
       "151.236.91.249",
       "178.130.128.27",
       "193.17.93.194"
+    ],
+    "cdn-vk.svoygame.com": [
+      "178.176.128.203"
     ],
     "cdn.cdngrand.com": [
       "104.21.72.146",
@@ -3526,6 +3529,9 @@
     ],
     "pb.nalog.ru": [
       "213.24.64.170"
+    ],
+    "pc.svoygame.com": [
+      "168.113.189.101"
     ],
     "pd.rkn.gov.ru": [
       "212.192.156.29"

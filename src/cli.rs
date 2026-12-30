@@ -66,8 +66,8 @@ pub struct SyncArgs {
     #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
     pub server_index: i32,
 
-    /// Время жизни локального DNS-кэша в часах (0 = всегда резолвить заново)
-    #[arg(long, default_value_t = 6)]
+    /// Время жизни локального DNS-кэша в часах (0 = всегда резолвить заново, до 168 ч)
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=168))]
     pub dns_cache_hours: u32,
 
     /// Каталог состояния (по умолчанию %LOCALAPPDATA%\AmneziaRouteSync, ~/Library/Application Support/AmneziaRouteSync или ~/.local/state/amnezia-route-sync)

@@ -43,7 +43,6 @@ fn atomic_write_with_mode(path: &Path, payload: &[u8], unix_mode: Option<u32>) -
 
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(payload)?;
-    temp.as_file().sync_all()?;
 
     #[cfg(unix)]
     if let Some(mode) = unix_mode {
@@ -53,7 +52,12 @@ fn atomic_write_with_mode(path: &Path, payload: &[u8], unix_mode: Option<u32>) -
     #[cfg(not(unix))]
     let _ = unix_mode;
 
+    temp.as_file().sync_all()?;
     temp.persist(path).map_err(|err| AppError::Io(err.error))?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -89,6 +93,7 @@ pub fn http_agent(timeout_secs: u64) -> ureq::Agent {
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs.saturating_add(15)))
         .redirects(5)
         .user_agent(USER_AGENT)
         .build()

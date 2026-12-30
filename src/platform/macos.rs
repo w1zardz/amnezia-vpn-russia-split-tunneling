@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::{CStr, c_char, c_int, c_uchar, c_void};
+use std::ffi::{c_int, c_uchar, c_void};
 use std::fs::{self, OpenOptions};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -68,6 +68,13 @@ type CFStringEncoding = u32;
 type CFNumberType = CFIndex;
 type Boolean = c_uchar;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CFRange {
+    location: CFIndex,
+    length: CFIndex,
+}
+
 const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
 const K_CF_NUMBER_SINT64_TYPE: CFNumberType = 4;
 const K_CF_NUMBER_SINT32_TYPE: CFNumberType = 3;
@@ -99,13 +106,7 @@ unsafe extern "C" {
         is_external: Boolean,
     ) -> CFStringRef;
     fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
-    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: CFStringEncoding) -> CFIndex;
-    fn CFStringGetCString(
-        the_string: CFStringRef,
-        buffer: *mut c_char,
-        buffer_size: CFIndex,
-        encoding: CFStringEncoding,
-    ) -> Boolean;
+    fn CFStringGetCharacters(the_string: CFStringRef, range: CFRange, buffer: *mut u16);
 
     fn CFArrayCreate(
         allocator: CFAllocatorRef,
@@ -198,24 +199,35 @@ unsafe fn cf_string_to_rust(s: CFStringRef) -> Option<String> {
         return None;
     }
     let len = unsafe { CFStringGetLength(s) };
-    let max_size = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) } + 1;
-    if max_size <= 0 || max_size > 1_048_576 {
+    if !(0..=1_048_576).contains(&len) {
         return None;
     }
-    let mut buf = vec![0u8; max_size as usize];
-    let ok = unsafe {
-        CFStringGetCString(
+    if len == 0 {
+        return Some(String::new());
+    }
+    let mut utf16 = vec![0u16; len as usize];
+    unsafe {
+        CFStringGetCharacters(
             s,
-            buf.as_mut_ptr().cast::<c_char>(),
-            max_size,
-            K_CF_STRING_ENCODING_UTF8,
-        )
-    };
-    if ok == 0 {
+            CFRange {
+                location: 0,
+                length: len,
+            },
+            utf16.as_mut_ptr(),
+        );
+    }
+    if utf16.contains(&0) {
         return None;
     }
-    let cstr = unsafe { CStr::from_ptr(buf.as_ptr().cast::<c_char>()) };
-    Some(cstr.to_string_lossy().into_owned())
+    String::from_utf16(&utf16).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawMacScalar {
+    Bool(bool),
+    Int32(i32),
+    Int64(i64),
+    Str(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +236,10 @@ pub struct RawMacSnapshot {
     pub version: u32,
     pub sites_present: bool,
     pub single_string_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub raw_mode: Option<RawMacScalar>,
+    #[serde(default)]
+    pub raw_enabled: Option<RawMacScalar>,
     pub state: RoutingState,
 }
 
@@ -263,74 +279,131 @@ pub fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
         unsafe { CFDictionaryGetKeysAndValues(raw_sites.0, keys.as_mut_ptr(), vals.as_mut_ptr()) };
         for i in 0..n {
             let Some(key_str) = (unsafe { cf_string_to_rust(keys[i]) }) else {
-                continue;
+                return Err(AppError::Update(format!(
+                    "{PREFS_ROUTE_KEY} содержит нестроковый или повреждённый ключ"
+                )));
             };
             let v_ref = vals[i];
+            if v_ref.is_null() {
+                return Err(AppError::Update(format!(
+                    "{PREFS_ROUTE_KEY}[{key_str}] имеет пустой указатель CoreFoundation"
+                )));
+            }
             let mut list = Vec::new();
-            if !v_ref.is_null() {
-                let tid = unsafe { CFGetTypeID(v_ref) };
-                if tid == unsafe { CFArrayGetTypeID() } {
-                    let arr_len = unsafe { CFArrayGetCount(v_ref) };
-                    for j in 0..arr_len {
-                        let item = unsafe { CFArrayGetValueAtIndex(v_ref, j) };
-                        if let Some(s) = unsafe { cf_string_to_rust(item) } {
-                            list.push(s);
-                        }
-                    }
-                } else if tid == unsafe { CFStringGetTypeID() } {
-                    if let Some(s) = unsafe { cf_string_to_rust(v_ref) } {
-                        list.push(s);
-                        single_string_keys.insert(key_str.clone());
-                    }
+            let tid = unsafe { CFGetTypeID(v_ref) };
+            if tid == unsafe { CFArrayGetTypeID() } {
+                let arr_len = unsafe { CFArrayGetCount(v_ref) };
+                for j in 0..arr_len {
+                    let item = unsafe { CFArrayGetValueAtIndex(v_ref, j) };
+                    let Some(s) = (unsafe { cf_string_to_rust(item) }) else {
+                        return Err(AppError::Update(format!(
+                            "{PREFS_ROUTE_KEY}[{key_str}] содержит неподдерживаемый элемент массива"
+                        )));
+                    };
+                    list.push(s);
                 }
+            } else if tid == unsafe { CFStringGetTypeID() } {
+                let Some(s) = (unsafe { cf_string_to_rust(v_ref) }) else {
+                    return Err(AppError::Update(format!(
+                        "{PREFS_ROUTE_KEY}[{key_str}] содержит повреждённую CFString"
+                    )));
+                };
+                list.push(s);
+                single_string_keys.insert(key_str.clone());
+            } else {
+                return Err(AppError::Update(format!(
+                    "{PREFS_ROUTE_KEY}[{key_str}] имеет неподдерживаемый тип CoreFoundation"
+                )));
             }
             sites.insert(key_str, list);
         }
     }
 
-    let raw_mode = CfOwned(unsafe { CFPreferencesCopyAppValue(k_mode.0, app.0) });
-    let mode = if raw_mode.0.is_null() {
-        None
+    let raw_mode_cf = CfOwned(unsafe { CFPreferencesCopyAppValue(k_mode.0, app.0) });
+    let (mode, raw_mode) = if raw_mode_cf.0.is_null() {
+        (None, None)
     } else {
-        let tid = unsafe { CFGetTypeID(raw_mode.0) };
+        let tid = unsafe { CFGetTypeID(raw_mode_cf.0) };
         if tid == unsafe { CFNumberGetTypeID() } {
             let mut val: i64 = 0;
             let ok = unsafe {
                 CFNumberGetValue(
-                    raw_mode.0,
+                    raw_mode_cf.0,
                     K_CF_NUMBER_SINT64_TYPE,
                     (&mut val as *mut i64).cast(),
                 )
             };
-            if ok != 0 { Some(val as i32) } else { None }
+            if ok != 0 {
+                let scalar = if let Ok(v32) = i32::try_from(val) {
+                    RawMacScalar::Int32(v32)
+                } else {
+                    RawMacScalar::Int64(val)
+                };
+                (i32::try_from(val).ok(), Some(scalar))
+            } else {
+                return Err(AppError::Update(
+                    "Не удалось прочитать CFNumber Conf.routeMode".to_string(),
+                ));
+            }
         } else if tid == unsafe { CFStringGetTypeID() } {
-            unsafe { cf_string_to_rust(raw_mode.0) }.and_then(|s| s.parse::<i32>().ok())
+            let s = unsafe { cf_string_to_rust(raw_mode_cf.0) }.ok_or_else(|| {
+                AppError::Update("Повреждённая строка Conf.routeMode".to_string())
+            })?;
+            (s.trim().parse::<i32>().ok(), Some(RawMacScalar::Str(s)))
+        } else if tid == unsafe { CFBooleanGetTypeID() } {
+            let b = unsafe { CFBooleanGetValue(raw_mode_cf.0) != 0 };
+            (Some(i32::from(b)), Some(RawMacScalar::Bool(b)))
         } else {
-            None
+            return Err(AppError::Update(
+                "Conf.routeMode имеет неподдерживаемый тип CoreFoundation".to_string(),
+            ));
         }
     };
 
-    let raw_enabled = CfOwned(unsafe { CFPreferencesCopyAppValue(k_enabled.0, app.0) });
-    let enabled = if raw_enabled.0.is_null() {
-        None
+    let raw_enabled_cf = CfOwned(unsafe { CFPreferencesCopyAppValue(k_enabled.0, app.0) });
+    let (enabled, raw_enabled) = if raw_enabled_cf.0.is_null() {
+        (None, None)
     } else {
-        let tid = unsafe { CFGetTypeID(raw_enabled.0) };
+        let tid = unsafe { CFGetTypeID(raw_enabled_cf.0) };
         if tid == unsafe { CFBooleanGetTypeID() } {
-            Some(unsafe { CFBooleanGetValue(raw_enabled.0) != 0 })
+            let b = unsafe { CFBooleanGetValue(raw_enabled_cf.0) != 0 };
+            (Some(b), Some(RawMacScalar::Bool(b)))
         } else if tid == unsafe { CFNumberGetTypeID() } {
             let mut val: i64 = 0;
             let ok = unsafe {
                 CFNumberGetValue(
-                    raw_enabled.0,
+                    raw_enabled_cf.0,
                     K_CF_NUMBER_SINT64_TYPE,
                     (&mut val as *mut i64).cast(),
                 )
             };
-            if ok != 0 { Some(val != 0) } else { None }
+            if ok != 0 {
+                let scalar = if let Ok(v32) = i32::try_from(val) {
+                    RawMacScalar::Int32(v32)
+                } else {
+                    RawMacScalar::Int64(val)
+                };
+                (Some(val != 0), Some(scalar))
+            } else {
+                return Err(AppError::Update(
+                    "Не удалось прочитать CFNumber Conf.sitesSplitTunnelingEnabled".to_string(),
+                ));
+            }
         } else if tid == unsafe { CFStringGetTypeID() } {
-            unsafe { cf_string_to_rust(raw_enabled.0) }.map(|s| s.eq_ignore_ascii_case("true"))
+            let s = unsafe { cf_string_to_rust(raw_enabled_cf.0) }.ok_or_else(|| {
+                AppError::Update("Повреждённая строка Conf.sitesSplitTunnelingEnabled".to_string())
+            })?;
+            let parsed = match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            };
+            (parsed, Some(RawMacScalar::Str(s)))
         } else {
-            None
+            return Err(AppError::Update(
+                "Conf.sitesSplitTunnelingEnabled имеет неподдерживаемый тип CoreFoundation"
+                    .to_string(),
+            ));
         }
     };
 
@@ -338,6 +411,8 @@ pub fn cf_read_raw_snapshot(domain: &str) -> Result<RawMacSnapshot> {
         version: 2,
         sites_present,
         single_string_keys,
+        raw_mode,
+        raw_enabled,
         state: RoutingState {
             sites,
             mode,
@@ -350,8 +425,57 @@ pub fn cf_read_routing_state(domain: &str) -> Result<RoutingState> {
     Ok(cf_read_raw_snapshot(domain)?.state)
 }
 
+unsafe fn set_raw_mac_scalar(
+    key: CFStringRef,
+    app: CFStringRef,
+    scalar: Option<&RawMacScalar>,
+) -> Result<()> {
+    match scalar {
+        None => unsafe { CFPreferencesSetAppValue(key, ptr::null(), app) },
+        Some(RawMacScalar::Bool(true)) => unsafe {
+            CFPreferencesSetAppValue(key, kCFBooleanTrue, app)
+        },
+        Some(RawMacScalar::Bool(false)) => unsafe {
+            CFPreferencesSetAppValue(key, kCFBooleanFalse, app)
+        },
+        Some(RawMacScalar::Int32(v)) => {
+            let val: i32 = *v;
+            let cf_num = CfOwned(unsafe {
+                CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&val as *const i32).cast(),
+                )
+            });
+            if cf_num.0.is_null() {
+                return Err(AppError::Update("CFNumberCreate failed".to_string()));
+            }
+            unsafe { CFPreferencesSetAppValue(key, cf_num.0, app) };
+        }
+        Some(RawMacScalar::Int64(v)) => {
+            let val: i64 = *v;
+            let cf_num = CfOwned(unsafe {
+                CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_SINT64_TYPE,
+                    (&val as *const i64).cast(),
+                )
+            });
+            if cf_num.0.is_null() {
+                return Err(AppError::Update("CFNumberCreate failed".to_string()));
+            }
+            unsafe { CFPreferencesSetAppValue(key, cf_num.0, app) };
+        }
+        Some(RawMacScalar::Str(s)) => {
+            let cf_s = cf_string(s)?;
+            unsafe { CFPreferencesSetAppValue(key, cf_s.0, app) };
+        }
+    }
+    Ok(())
+}
+
 pub fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> {
-    if snap.state.sites.len() > MAX_REGISTRY_ENTRIES {
+    if snap.state.sites.len() > 16_384 {
         return Err(AppError::Update(format!(
             "refusing suspicious ExceptSites count: {}",
             snap.state.sites.len()
@@ -423,29 +547,17 @@ pub fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> 
         unsafe { CFPreferencesSetAppValue(k_sites.0, ptr::null(), app.0) };
     }
 
-    match snap.state.mode {
-        Some(m) => {
-            let num_val: i32 = m;
-            let cf_num = CfOwned(unsafe {
-                CFNumberCreate(
-                    ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&num_val as *const i32).cast(),
-                )
-            });
-            if cf_num.0.is_null() {
-                return Err(AppError::Update("CFNumberCreate failed".to_string()));
-            }
-            unsafe { CFPreferencesSetAppValue(k_mode.0, cf_num.0, app.0) };
-        }
-        None => unsafe { CFPreferencesSetAppValue(k_mode.0, ptr::null(), app.0) },
-    }
+    let eff_mode = snap
+        .raw_mode
+        .clone()
+        .or_else(|| snap.state.mode.map(RawMacScalar::Int32));
+    unsafe { set_raw_mac_scalar(k_mode.0, app.0, eff_mode.as_ref()) }?;
 
-    match snap.state.enabled {
-        Some(true) => unsafe { CFPreferencesSetAppValue(k_enabled.0, kCFBooleanTrue, app.0) },
-        Some(false) => unsafe { CFPreferencesSetAppValue(k_enabled.0, kCFBooleanFalse, app.0) },
-        None => unsafe { CFPreferencesSetAppValue(k_enabled.0, ptr::null(), app.0) },
-    }
+    let eff_enabled = snap
+        .raw_enabled
+        .clone()
+        .or_else(|| snap.state.enabled.map(RawMacScalar::Bool));
+    unsafe { set_raw_mac_scalar(k_enabled.0, app.0, eff_enabled.as_ref()) }?;
 
     let ok = unsafe {
         CFPreferencesSynchronize(app.0, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
@@ -459,21 +571,26 @@ pub fn cf_write_raw_snapshot(domain: &str, snap: &RawMacSnapshot) -> Result<()> 
 }
 
 pub fn cf_write_routing_state(domain: &str, state: &RoutingState) -> Result<()> {
-    let preserved_single_keys = cf_read_raw_snapshot(domain)
-        .map(|existing| {
-            existing
-                .single_string_keys
-                .into_iter()
-                .filter(|k| state.sites.get(k).is_some_and(|vals| vals.len() == 1))
-                .collect()
-        })
-        .unwrap_or_default();
+    if state.sites.len() > MAX_REGISTRY_ENTRIES {
+        return Err(AppError::Update(format!(
+            "refusing suspicious ExceptSites count: {}",
+            state.sites.len()
+        )));
+    }
+    let existing = cf_read_raw_snapshot(domain)?;
+    let preserved_single_keys = existing
+        .single_string_keys
+        .into_iter()
+        .filter(|k| state.sites.get(k).is_some_and(|vals| vals.len() == 1))
+        .collect();
     cf_write_raw_snapshot(
         domain,
         &RawMacSnapshot {
             version: 2,
             sites_present: true,
             single_string_keys: preserved_single_keys,
+            raw_mode: state.mode.map(RawMacScalar::Int32),
+            raw_enabled: state.enabled.map(RawMacScalar::Bool),
             state: state.clone(),
         },
     )
@@ -501,7 +618,20 @@ fn export_preferences_plist() -> Result<plist::Dictionary> {
 // --- macOS Process Inspection ------------------------------------------------
 
 fn pgrep_exact(name: &str) -> Result<Vec<u32>> {
-    let out = Command::new("/usr/bin/pgrep").args(["-x", name]).output()?;
+    pgrep_exact_inner(name, false)
+}
+
+fn pgrep_exact_current_user(name: &str) -> Result<Vec<u32>> {
+    pgrep_exact_inner(name, true)
+}
+
+fn pgrep_exact_inner(name: &str, current_user_only: bool) -> Result<Vec<u32>> {
+    let mut cmd = Command::new("/usr/bin/pgrep");
+    if current_user_only {
+        let uid = unsafe { libc::getuid() };
+        cmd.args(["-u", &uid.to_string()]);
+    }
+    let out = cmd.args(["-x", name]).output()?;
     let code = out.status.code().unwrap_or(2);
     if code != 0 && code != 1 {
         return Err(AppError::Update(format!(
@@ -601,7 +731,8 @@ pub fn pid_executable_path(pid: u32) -> Result<Option<PathBuf>> {
     }
     let slice = &buf[..rc as usize];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let path = PathBuf::from(String::from_utf8_lossy(&slice[..end]).into_owned());
+    use std::os::unix::ffi::OsStrExt;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&slice[..end]));
     Ok(Some(path.canonicalize().unwrap_or(path)))
 }
 
@@ -711,11 +842,17 @@ fn node_process_arguments(pid: u32) -> Result<Option<Vec<String>>> {
     while pos < data.len() && data[pos] == 0 {
         pos += 1;
     }
-    let args: Vec<String> = data[pos..]
-        .split(|&b| b == 0)
-        .take(argc as usize)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
+    let mut args: Vec<String> = Vec::with_capacity(argc as usize);
+    let mut cur = pos;
+    for _ in 0..(argc as usize) {
+        let Some(rel_nul) = data[cur..].iter().position(|&b| b == 0) else {
+            return Err(AppError::Update(
+                "обрезанный буфер аргументов Node-клиента".to_string(),
+            ));
+        };
+        args.push(String::from_utf8_lossy(&data[cur..cur + rel_nul]).into_owned());
+        cur += rel_nul + 1;
+    }
     Ok(Some(args))
 }
 
@@ -762,12 +899,6 @@ fn is_node_claude_cli(pid: u32) -> Result<bool> {
             continue;
         }
         let p = Path::new(arg);
-        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if fname != "cli.js" && fname != "claude" {
-            continue;
-        }
         let base_dir = if p.is_absolute() {
             None
         } else {
@@ -851,8 +982,11 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn acquire_lock(&self, state_dir: &Path) -> Result<Option<Box<dyn std::any::Any>>> {
+        let existed = state_dir.exists();
         fs::create_dir_all(state_dir)?;
-        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        if !existed {
+            let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
+        }
         let lock_path = state_dir.join("update.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -867,21 +1001,23 @@ impl PlatformBackend for MacosBackend {
 
         let mut global_file = None;
         let default_dir = self.default_state_dir();
-        if default_dir != state_dir && fs::create_dir_all(&default_dir).is_ok() {
-            let _ = fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o700));
-            if let Ok(gf) = OpenOptions::new()
+        if default_dir != state_dir {
+            let def_existed = default_dir.exists();
+            fs::create_dir_all(&default_dir)?;
+            if !def_existed {
+                let _ = fs::set_permissions(&default_dir, fs::Permissions::from_mode(0o700));
+            }
+            let gf = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(default_dir.join("update.lock"))
-            {
-                let rc_g = unsafe { libc::flock(gf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc_g != 0 {
-                    return Ok(None);
-                }
-                global_file = Some(gf);
+                .open(default_dir.join("update.lock"))?;
+            let rc_g = unsafe { libc::flock(gf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc_g != 0 {
+                return Ok(None);
             }
+            global_file = Some(gf);
         }
 
         Ok(Some(Box::new(FlockGuard {
@@ -1033,8 +1169,65 @@ impl PlatformBackend for MacosBackend {
                 ));
             }
         } else {
-            let prev_state: RoutingState = serde_json::from_value(snapshot.clone())?;
-            cf_write_routing_state(APP_DOMAIN, &prev_state)?;
+            // Совместимость со старым Python-журналом macOS, где значения sites могли быть как массивами, так и одиночными строками.
+            let mut single_keys = BTreeSet::new();
+            let prev_state: RoutingState = if let Ok(st) =
+                serde_json::from_value::<RoutingState>(snapshot.clone())
+            {
+                st
+            } else {
+                let obj = snapshot.as_object().ok_or_else(|| {
+                    AppError::Update("повреждён legacy macOS snapshot".to_string())
+                })?;
+                let sites_obj = obj
+                    .get("sites")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| {
+                        AppError::Update("нет объекта sites в legacy macOS snapshot".to_string())
+                    })?;
+                let mut parsed_sites = BTreeMap::new();
+                for (k, v) in sites_obj {
+                    if let Some(s) = v.as_str() {
+                        single_keys.insert(k.clone());
+                        parsed_sites.insert(k.clone(), vec![s.to_string()]);
+                    } else if let Some(arr) = v.as_array() {
+                        let mut vec_s = Vec::with_capacity(arr.len());
+                        for it in arr {
+                            let s = it.as_str().ok_or_else(|| {
+                                AppError::Update(
+                                    "нестроковый элемент в legacy macOS snapshot".to_string(),
+                                )
+                            })?;
+                            vec_s.push(s.to_string());
+                        }
+                        parsed_sites.insert(k.clone(), vec_s);
+                    } else {
+                        return Err(AppError::Update(
+                            "неподдерживаемый тип элемента sites в legacy macOS snapshot"
+                                .to_string(),
+                        ));
+                    }
+                }
+                let mode = obj
+                    .get("mode")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok());
+                let enabled = obj.get("enabled").and_then(|v| v.as_bool());
+                RoutingState {
+                    sites: parsed_sites,
+                    mode,
+                    enabled,
+                }
+            };
+            let legacy_raw = RawMacSnapshot {
+                version: 2,
+                sites_present: true,
+                single_string_keys: single_keys,
+                raw_mode: prev_state.mode.map(RawMacScalar::Int32),
+                raw_enabled: prev_state.enabled.map(RawMacScalar::Bool),
+                state: prev_state.clone(),
+            };
+            cf_write_raw_snapshot(APP_DOMAIN, &legacy_raw)?;
             let verified = cf_read_routing_state(APP_DOMAIN)?;
             if verified != prev_state {
                 return Err(AppError::Update(
@@ -1051,9 +1244,13 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn inspect_session(&self, server_index_override: i32) -> Result<SessionState> {
-        let gui_running = !pgrep_exact("AmneziaVPN")?.is_empty();
+        let gui_running = !pgrep_exact_current_user("AmneziaVPN")?.is_empty();
         let connected = !pgrep_exact("amneziawg-go")?.is_empty();
-        let prefs = export_preferences_plist().unwrap_or_default();
+        let prefs = match export_preferences_plist() {
+            Ok(p) => p,
+            Err(err) if (gui_running || connected) && server_index_override < 0 => return Err(err),
+            Err(_) => Default::default(),
+        };
         let auto_connect = prefs
             .get("Conf.autoConnect")
             .and_then(|v| v.as_boolean())
@@ -1083,6 +1280,11 @@ impl PlatformBackend for MacosBackend {
         if no_restart && (session.gui_running || session.connected) {
             return Err(AppError::Update(
                 "Указан --no-restart, но AmneziaVPN сейчас запущена или подключена.".to_string(),
+            ));
+        }
+        if !session.gui_running && session.connected {
+            return Err(AppError::Update(
+                "AmneziaWG активен без GUI; безопасная запись Preferences невозможна".to_string(),
             ));
         }
         if session.gui_running && !session.connected {
@@ -1361,7 +1563,7 @@ impl PlatformBackend for MacosBackend {
         keep_clients_open: bool,
         allow_reconnect: bool,
     ) -> Result<()> {
-        let gui_pids = pgrep_exact("AmneziaVPN")?;
+        let gui_pids = pgrep_exact_current_user("AmneziaVPN")?;
         let tun_running = !pgrep_exact("amneziawg-go")?.is_empty();
         if gui_pids.is_empty() == session.gui_running || tun_running != session.connected {
             return Err(AppError::SessionChanged(
@@ -1384,7 +1586,9 @@ impl PlatformBackend for MacosBackend {
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if pgrep_exact("AmneziaVPN")?.is_empty() && pgrep_exact("amneziawg-go")?.is_empty() {
+            if pgrep_exact_current_user("AmneziaVPN")?.is_empty()
+                && pgrep_exact("amneziawg-go")?.is_empty()
+            {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(250));
@@ -1399,7 +1603,7 @@ impl PlatformBackend for MacosBackend {
         if !session.gui_running {
             return Ok(());
         }
-        let gui_running = !pgrep_exact("AmneziaVPN")?.is_empty();
+        let gui_running = !pgrep_exact_current_user("AmneziaVPN")?.is_empty();
         let tun_running = !pgrep_exact("amneziawg-go")?.is_empty();
         if gui_running && (!session.connected || tun_running) {
             return Ok(());
@@ -1444,7 +1648,7 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn notify_deferred(&self, import_path: &Path) {
-        let message = "VPN включён, поэтому новый список RU Direct не применён. Импортируйте файл в Amnezia: Раздельное туннелирование → Импорт → Заменить.";
+        let message = "VPN включён, поэтому новый список RU Direct отложен (ваши ручные записи сохранены в файле). Можно импортировать файл вручную в Раздельном туннелировании.";
         let script = format!(
             "display notification {:?} with title \"Amnezia RU Direct\" subtitle {:?}",
             message,
@@ -1461,7 +1665,16 @@ pub fn run_smb_disable() -> Result<()> {
         .map(PathBuf::from)
         .ok_or_else(|| AppError::Update("Не задан HOME".to_string()))?;
     let smb_conf = home.join("Library").join("Preferences").join("nsmb.conf");
-    let existing = fs::read_to_string(&smb_conf).ok();
+    let existing = match fs::read_to_string(&smb_conf) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(AppError::Update(format!(
+                "не удалось прочитать {}: {e}",
+                smb_conf.display()
+            )));
+        }
+    };
     match patch_nsmb_conf(existing.as_deref()) {
         SmbPatchOutcome::AlreadyConfiguredByUser => {
             println!(
@@ -1553,6 +1766,14 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     dry_opts.allow_vpn_reconnect = false;
     dry_opts.keep_clients_open = false;
     run_sync(&backend, &dry_opts)?;
+    if normalized_opts.dry_run {
+        return Ok(());
+    }
+
+    crate::sync::import_repo_protected_ips_if_present(
+        normalized_opts.source.as_deref(),
+        &effective_state_dir,
+    )?;
 
     let _ = Command::new("launchctl")
         .args(["bootout", &service_target])
@@ -1573,6 +1794,18 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
 
     fs::create_dir_all(&install_dir)?;
     let _ = fs::set_permissions(&install_dir, fs::Permissions::from_mode(0o700));
+    if effective_state_dir != install_dir {
+        let meta = serde_json::json!({
+            "version": 1,
+            "state_dir": effective_state_dir.to_string_lossy(),
+        });
+        atomic_write_private(
+            &install_dir.join("install-meta.json"),
+            &crate::util::json_bytes(&meta)?,
+        )?;
+    } else {
+        let _ = crate::sync::remove_file_if_exists(&install_dir.join("install-meta.json"));
+    }
 
     let current_exe = std::env::current_exe()?;
     if current_exe != target_bin {
@@ -1659,18 +1892,34 @@ pub fn run_uninstall() -> Result<()> {
         .args(["bootout", &service_target])
         .output();
 
-    let journal_path = install_dir.join(backend.journal_filename());
-    if journal_path.exists() {
-        let rec = SyncOptions {
-            recover_only: true,
-            ..Default::default()
-        };
-        run_sync(&backend, &rec)?;
-    }
-    if journal_path.exists() {
-        return Err(AppError::Update(
-            "Routing recovery не завершён; файлы сохранены".to_string(),
-        ));
+    let custom_state_dir = fs::read_to_string(install_dir.join("install-meta.json"))
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str::<serde_json::Value>(crate::util::strip_utf8_bom(&s)).ok()
+        })
+        .and_then(|v| {
+            v.get("state_dir")
+                .and_then(|d| d.as_str())
+                .map(PathBuf::from)
+        });
+    for dir_to_recover in [Some(install_dir.clone()), custom_state_dir]
+        .into_iter()
+        .flatten()
+    {
+        let journal_path = dir_to_recover.join(backend.journal_filename());
+        if journal_path.exists() {
+            let rec = SyncOptions {
+                recover_only: true,
+                state_dir: Some(dir_to_recover.clone()),
+                ..Default::default()
+            };
+            run_sync(&backend, &rec)?;
+        }
+        if journal_path.exists() {
+            return Err(AppError::Update(
+                "Routing recovery не завершён; файлы сохранены".to_string(),
+            ));
+        }
     }
 
     let _ = fs::remove_file(&launch_agent);
@@ -1693,6 +1942,7 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         .unwrap_or_else(|| backend.default_state_dir());
     let routing = backend.read_routing_state()?;
     let managed = load_string_list(&state_dir.join(backend.managed_filename())).unwrap_or_default();
+    let manual_count = crate::sync::count_manual_entries(&routing.sites, &managed);
     let session = backend.inspect_session(-1)?;
 
     println!("Записей в Conf.ExceptSites: {}", routing.sites.len());
@@ -1705,6 +1955,7 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         "Записей под управлением amnezia-route-sync: {}",
         managed.len()
     );
+    println!("Ручных записей пользователя (сохраняются всегда, включая --lite): {manual_count}");
     println!(
         "GUI запущена: {}; AmneziaWG активен: {}",
         session.gui_running, session.connected

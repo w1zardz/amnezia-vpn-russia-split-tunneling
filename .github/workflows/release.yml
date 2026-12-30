@@ -282,12 +282,16 @@ jobs:
       - name: Detect changed routing assets
         id: changes
         run: |
+          SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
           if git diff --quiet -- dist/amnezia-ru-direct.json dist/amnezia-ru-direct-lite.json \
             dist/amnezia-ru-direct-ip.json dist/ru-direct-domains.txt dist/ru-direct-ipv4.txt \
             dist/wg-allowed-ips.txt dist/happ-ru-direct.json; then
             echo "routes=false" >> "$GITHUB_OUTPUT"
             if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
               git checkout -- dist/manifest.json dist/RELEASE_NOTES.md
+              if ! "${SYNC_BIN}" verify-dist >/dev/null 2>&1; then
+                "${SYNC_BIN}" build
+              fi
             fi
           else
             echo "routes=true" >> "$GITHUB_OUTPUT"
@@ -296,15 +300,26 @@ jobs:
       - name: Commit updated snapshot
         if: github.event_name != 'push'
         run: |
+          SYNC_BIN="${RUNNER_TEMP}/bin/amnezia-route-sync-linux-x86_64"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -- config/asn-expand.json data/prefixes.json data/external.json data/external-report.md data/external-candidates.json data/domain-ips.json dist
           if git diff --cached --quiet; then
             echo "изменений нет"
           else
+            "${SYNC_BIN}" privacy-scan
+            "${SYNC_BIN}" catalog
+            "${SYNC_BIN}" verify-dist
+            "${SYNC_BIN}" build --dry-run --with-external
             git commit -m "RU Direct: обновление списков $(date -u +%Y-%m-%d)" \
               -- config/asn-expand.json data/prefixes.json data/external.json data/external-report.md data/external-candidates.json data/domain-ips.json dist
-            git push || (git pull --rebase origin master && git push)
+            if ! git push; then
+              git fetch origin master
+              git diff --quiet HEAD~1..origin/master -- Cargo.toml Cargo.lock src .github
+              git rebase origin/master
+              "${SYNC_BIN}" verify-dist
+              git push
+            fi
           fi
 
       - name: Publish GitHub Release
@@ -348,7 +363,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
             gh release list --limit 200 --json tagName --jq '.[].tagName' |
               grep -E '^ru-direct-' |
-              tail -n +6 |
+              tail -n +31 |
               while read -r old; do
                 [ "${old}" = "${TAG}" ] || gh release delete "${old}" --cleanup-tag --yes
               done

@@ -7,7 +7,7 @@
   "rejected_count": 55186,
   "dropped_by_limit": 459,
   "domain_count": 1044,
-  "root_count": 1205,
+  "root_count": 1204,
   "roots_dropped": 0,
   "sources": {
     "mobile-whitelist-cidr": {
@@ -24631,14 +24631,6 @@
       ],
       "asn": [
         8342
-      ]
-    },
-    "sudrf.ru": {
-      "sources": [
-        "egkodin-ru-sites"
-      ],
-      "asn": [
-        12389
       ]
     },
     "summerstage.ru": {

@@ -215,6 +215,7 @@ catalog.wb.ru
 cbr.ru
 cdek.ru
 cdn-tinkoff.ru
+cdn-vk.svoygame.com
 cdn.cdngrand.com
 cdn.cian.site
 cdn.dzen.ru
@@ -888,6 +889,7 @@ payments.sberbank.ru
 paysecure.ru
 payselection.com
 pb.nalog.ru
+pc.svoygame.com
 pd.rkn.gov.ru
 pedsovet.su
 perekrestok.ru

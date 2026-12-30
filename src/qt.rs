@@ -470,6 +470,43 @@ fn strip_unquoted_ini_comment(value: &str) -> &str {
     value
 }
 
+/// Распознаёт заголовок секции Qt INI `[Section]` даже при наличии завершающего `;`-комментария.
+pub fn parse_qt_ini_section_header(trimmed_line: &str) -> Option<&str> {
+    if !trimmed_line.starts_with('[') {
+        return None;
+    }
+    let without_comment = strip_unquoted_ini_comment(trimmed_line).trim_end();
+    if without_comment.len() >= 2 && without_comment.ends_with(']') {
+        Some(without_comment[1..without_comment.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// Декодирует `%XX`-экранирование имени ключа Qt QSettings INI (`Conf%5CrouteMode` -> `Conf\routeMode`).
+pub fn unescape_qt_ini_key(raw_key: &str) -> String {
+    let bytes = raw_key.as_bytes();
+    if !bytes.contains(&b'%') {
+        return raw_key.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw_key.to_string())
+}
+
 /// Читает ключ внутри секции `[section]` Qt INI-файла (без разрушения структуры файла).
 /// Поздние записи и явная секция `[section]` перекрывают ранние записи из `[General]`.
 pub fn read_qt_ini_value(ini_text: &str, section: &str, key: &str) -> Option<String> {
@@ -485,18 +522,18 @@ pub fn read_qt_ini_value(ini_text: &str, section: &str, key: &str) -> Option<Str
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current_section = trimmed[1..trimmed.len() - 1].trim();
+        if let Some(sec) = parse_qt_ini_section_header(trimmed) {
+            current_section = sec;
             continue;
         }
         if let Some((k, v)) = raw_line.split_once('=') {
-            let k_trim = k.trim();
+            let k_decoded = unescape_qt_ini_key(k.trim());
             let in_general =
                 current_section.is_empty() || current_section.eq_ignore_ascii_case("General");
-            if current_section == section && k_trim == key {
+            if current_section == section && k_decoded == key {
                 let clean = strip_unquoted_ini_comment(v.trim_end_matches('\r')).trim();
                 from_section = Some(clean.to_string());
-            } else if in_general && (k_trim == prefix_backslash || k_trim == prefix_slash) {
+            } else if in_general && (k_decoded == prefix_backslash || k_decoded == prefix_slash) {
                 let clean = strip_unquoted_ini_comment(v.trim_end_matches('\r')).trim();
                 from_general = Some(clean.to_string());
             }
@@ -540,11 +577,11 @@ pub fn patch_qt_ini_section(
     for raw_line in ini_text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Some(sec) = parse_qt_ini_section_header(trimmed) {
             if current_section == section {
                 flush_remaining_in_section(&mut out_lines, &mut applied);
             }
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            current_section = sec.to_string();
             if current_section == section {
                 found_section = true;
             }
@@ -555,19 +592,21 @@ pub fn patch_qt_ini_section(
         if !trimmed.starts_with(';') && !trimmed.starts_with('#') {
             if let Some((k, _)) = line.split_once('=') {
                 let k_trim = k.trim();
+                let k_decoded = unescape_qt_ini_key(k_trim);
                 let in_general =
                     current_section.is_empty() || current_section.eq_ignore_ascii_case("General");
                 if is_non_general_target
                     && in_general
                     && updates.iter().any(|&(uk, _)| {
-                        k_trim == format!("{section}\\{uk}") || k_trim == format!("{section}/{uk}")
+                        k_decoded == format!("{section}\\{uk}")
+                            || k_decoded == format!("{section}/{uk}")
                     })
                 {
                     // Удаляем устаревший дубликат `Section\key` из `[General]`, чтобы не конфликтовал с `[Section]`.
                     continue;
                 }
                 if current_section == section {
-                    if let Some(pos) = updates.iter().position(|&(uk, _)| uk == k_trim) {
+                    if let Some(pos) = updates.iter().position(|&(uk, _)| uk == k_decoded) {
                         if !applied[pos] {
                             if let Some(new_val) = updates[pos].1 {
                                 out_lines.push(format!("{k_trim}={new_val}"));

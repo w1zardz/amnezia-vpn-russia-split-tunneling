@@ -71,6 +71,12 @@ pub struct DnsCacheDoc {
     pub addresses: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_known_addresses: BTreeMap<String, Vec<String>>,
+    #[serde(default = "default_true")]
+    pub complete: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +85,7 @@ pub struct DnsResolution {
     pub previous_addresses: BTreeMap<String, Vec<String>>,
     pub updated_at: String,
     pub cached: bool,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,12 +192,126 @@ pub trait PlatformBackend {
     fn notify_deferred(&self, import_path: &Path);
 }
 
-pub fn load_protected_ips(path: &Path) -> Result<BTreeSet<Ipv4Addr>> {
-    if !path.exists() {
-        return Ok(BTreeSet::new());
+pub fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::Update(format!(
+            "не удалось удалить {}: {err}",
+            path.display()
+        ))),
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| AppError::Update(format!("не удалось прочитать {}: {e}", path.display())))?;
+}
+
+pub fn count_manual_entries(sites: &BTreeMap<String, Vec<String>>, managed: &[String]) -> usize {
+    let managed_set: HashSet<&str> = managed.iter().map(String::as_str).collect();
+    sites
+        .keys()
+        .filter(|k| !managed_set.contains(k.as_str()))
+        .count()
+}
+
+pub fn import_repo_protected_ips_if_present(source: Option<&str>, state_dir: &Path) -> Result<()> {
+    let dest = state_dir.join("protected-ips.json");
+    if dest.exists() {
+        let _ = load_protected_ips(&dest)?;
+        return Ok(());
+    }
+    let mut candidates = Vec::new();
+    if let Some(src) = source {
+        if !src.to_ascii_lowercase().starts_with("https://") {
+            let p = Path::new(src);
+            for anc in p.ancestors().take(4) {
+                let c = anc.join("config").join("protected-ips.json");
+                if c.is_file() {
+                    candidates.push(c);
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let c = cwd.join("config").join("protected-ips.json");
+        if c.is_file() && !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+    if let Some(found) = candidates.into_iter().next() {
+        let parsed = load_protected_ips(&found)?;
+        if !parsed.is_empty() {
+            let raw = fs::read(&found)?;
+            atomic_write_private(&dest, &raw)?;
+            println!(
+                "Импортирована локальная защита IP VPN-сервера: {} ({} IP)",
+                dest.display(),
+                parsed.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_sites_against_protected_ips(
+    sites: &BTreeMap<String, Vec<String>>,
+    protected_ips: &BTreeSet<Ipv4Addr>,
+) -> Result<()> {
+    if protected_ips.is_empty() {
+        return Ok(());
+    }
+    for (key, vals) in sites {
+        if PRIVATE_SUBNET_RANGES.contains(&key.as_str()) {
+            let net = Ipv4Cidr::parse_strict(key)?;
+            for &prot in protected_ips {
+                if net.contains_addr(prot) {
+                    return Err(AppError::Update(format!(
+                        "защищённый IP {prot} попадает в локальную подсеть {key}; добавьте --no-local-subnets"
+                    )));
+                }
+            }
+            continue;
+        }
+        if let Ok(net) = Ipv4Cidr::parse_strict(key) {
+            for &prot in protected_ips {
+                if net.contains_addr(prot) {
+                    return Err(AppError::Update(format!(
+                        "маршрут или ручная запись {key} покрывает защищённый IP {prot}"
+                    )));
+                }
+            }
+        }
+        for raw_ip in vals {
+            if let Ok(ip) = parse_canonical_ipv4(raw_ip.trim()) {
+                if protected_ips.contains(&ip) {
+                    return Err(AppError::Update(format!(
+                        "запись {key} содержит защищённый IP {ip}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint_protected_ips(protected_ips: &BTreeSet<Ipv4Addr>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for ip in protected_ips {
+        h.update(ip.octets());
+    }
+    format!("{:x}", h.finalize())
+}
+
+pub fn load_protected_ips(path: &Path) -> Result<BTreeSet<Ipv4Addr>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => {
+            return Err(AppError::Update(format!(
+                "не удалось прочитать {}: {e}",
+                path.display()
+            )));
+        }
+    };
     let doc: serde_json::Value = serde_json::from_str(strip_utf8_bom(&raw))
         .map_err(|e| AppError::Update(format!("не удалось прочитать {}: {e}", path.display())))?;
     let arr = if let Some(obj) = doc.as_object() {
@@ -414,59 +535,60 @@ pub fn resolve_client_domains(
     concurrency: usize,
 ) -> DnsResolution {
     let now_str = Utc::now().to_rfc3339();
-    if domains.is_empty() {
-        return DnsResolution {
-            addresses: BTreeMap::new(),
-            previous_addresses: BTreeMap::new(),
-            updated_at: now_str,
-            cached: false,
-        };
-    }
-
     let mut previous_addresses: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if cache_path.exists() {
-        if let Ok(raw) = fs::read_to_string(cache_path) {
-            if let Ok(cached) = serde_json::from_str::<DnsCacheDoc>(strip_utf8_bom(&raw)) {
-                if cached.version == 1 {
-                    let prev_source = if !cached.last_known_addresses.is_empty() {
-                        &cached.last_known_addresses
-                    } else {
-                        &cached.addresses
-                    };
-                    for (host, ips) in prev_source {
-                        let clean = filter_public_ipv4_strings(ips);
-                        if !clean.is_empty() {
-                            previous_addresses.insert(host.clone(), clean);
-                        }
+    if let Ok(raw) = fs::read_to_string(cache_path) {
+        if let Ok(cached) = serde_json::from_str::<DnsCacheDoc>(strip_utf8_bom(&raw)) {
+            if cached.version == 1 {
+                for (host, ips) in &cached.addresses {
+                    let clean = filter_public_ipv4_strings(ips);
+                    if !clean.is_empty() {
+                        previous_addresses.insert(host.clone(), clean);
                     }
+                }
+                for (host, ips) in &cached.last_known_addresses {
+                    let clean = filter_public_ipv4_strings(ips);
+                    if !clean.is_empty() {
+                        previous_addresses.insert(host.clone(), clean);
+                    }
+                }
 
-                    if dns_cache_hours > 0 {
-                        if let Ok(updated_dt) = DateTime::parse_from_rfc3339(&cached.updated_at) {
-                            let age =
-                                Utc::now().signed_duration_since(updated_dt.with_timezone(&Utc));
-                            // За 5 минут до истечения срока уже обновляем кэш
-                            let max_minutes = (dns_cache_hours as i64) * 60 - 5;
-                            if age.num_seconds() >= 0 && age.num_minutes() < max_minutes {
-                                let cached_domains: BTreeSet<&String> =
-                                    cached.domains.iter().collect();
-                                if domains.iter().all(|d| cached_domains.contains(d)) {
-                                    let wanted: BTreeSet<&str> =
-                                        domains.iter().map(String::as_str).collect();
-                                    let mut fresh = BTreeMap::new();
-                                    for (k, v) in &cached.addresses {
-                                        if !wanted.contains(k.as_str()) {
-                                            continue;
-                                        }
-                                        let clean = filter_public_ipv4_strings(v);
-                                        if !clean.is_empty() {
-                                            fresh.insert(k.clone(), clean);
-                                        }
+                if domains.is_empty() {
+                    return DnsResolution {
+                        addresses: BTreeMap::new(),
+                        previous_addresses,
+                        updated_at: now_str,
+                        cached: false,
+                        complete: true,
+                    };
+                }
+
+                if dns_cache_hours > 0 && cached.complete {
+                    if let Ok(updated_dt) = DateTime::parse_from_rfc3339(&cached.updated_at) {
+                        let age = Utc::now().signed_duration_since(updated_dt.with_timezone(&Utc));
+                        // За 5 минут до истечения срока уже обновляем кэш
+                        let max_minutes = (dns_cache_hours as i64) * 60 - 5;
+                        if age.num_seconds() >= 0 && age.num_minutes() < max_minutes {
+                            let cached_domains: BTreeSet<&String> = cached.domains.iter().collect();
+                            if domains.iter().all(|d| cached_domains.contains(d)) {
+                                let wanted: BTreeSet<&str> =
+                                    domains.iter().map(String::as_str).collect();
+                                let mut fresh = BTreeMap::new();
+                                for (k, v) in &cached.addresses {
+                                    if !wanted.contains(k.as_str()) {
+                                        continue;
                                     }
+                                    let clean = filter_public_ipv4_strings(v);
+                                    if !clean.is_empty() {
+                                        fresh.insert(k.clone(), clean);
+                                    }
+                                }
+                                if !fresh.is_empty() {
                                     return DnsResolution {
                                         addresses: fresh,
                                         previous_addresses,
                                         updated_at: cached.updated_at,
                                         cached: true,
+                                        complete: true,
                                     };
                                 }
                             }
@@ -475,6 +597,16 @@ pub fn resolve_client_domains(
                 }
             }
         }
+    }
+
+    if domains.is_empty() {
+        return DnsResolution {
+            addresses: BTreeMap::new(),
+            previous_addresses,
+            updated_at: now_str,
+            cached: false,
+            complete: true,
+        };
     }
 
     struct DnsPoolState {
@@ -539,29 +671,36 @@ pub fn resolve_client_domains(
         });
     }
 
+    let mut timed_out = false;
     let addresses = if let Ok(mut guard) = pool.inner.lock() {
         while guard.1 > 0 {
             let now = Instant::now();
             if now >= deadline {
+                timed_out = true;
                 break;
             }
             match pool.done_cv.wait_timeout(guard, deadline - now) {
                 Ok((g, res)) => {
                     guard = g;
                     if res.timed_out() {
+                        timed_out = true;
                         break;
                     }
                 }
                 Err(poisoned) => {
                     guard = poisoned.into_inner().0;
+                    timed_out = true;
                     break;
                 }
             }
         }
         guard.0.clone()
     } else {
+        timed_out = true;
         BTreeMap::new()
     };
+    let all_visited = pool.next_idx.load(Ordering::Relaxed) >= domains.len();
+    let complete = !timed_out && all_visited && (!addresses.is_empty() || domains.is_empty());
     let failed = domains.len().saturating_sub(addresses.len());
     if failed > 0 {
         eprintln!(
@@ -575,6 +714,7 @@ pub fn resolve_client_domains(
         previous_addresses,
         updated_at: Utc::now().to_rfc3339(),
         cached: false,
+        complete,
     }
 }
 
@@ -759,6 +899,10 @@ struct PreparedPlanDoc {
     no_local_subnets: bool,
     youtube_ingest_direct: bool,
     dns_cache_hours: u32,
+    #[serde(default)]
+    protected_fingerprint: String,
+    #[serde(default)]
+    requested_domains: Vec<String>,
     text: String,
     dns: PreparedDnsDoc,
 }
@@ -769,6 +913,8 @@ struct PreparedDnsDoc {
     addresses: BTreeMap<String, Vec<String>>,
     previous_addresses: BTreeMap<String, Vec<String>>,
     cached: bool,
+    #[serde(default = "default_true")]
+    complete: bool,
 }
 
 pub fn save_prepared_plan(
@@ -777,6 +923,7 @@ pub fn save_prepared_plan(
     options: &SyncOptions,
     list: &ParsedImportList,
     dns: &DnsResolution,
+    protected_ips: &BTreeSet<Ipv4Addr>,
 ) -> Result<()> {
     let mut addrs = BTreeMap::new();
     let mut prev = BTreeMap::new();
@@ -796,12 +943,15 @@ pub fn save_prepared_plan(
         no_local_subnets: options.no_local_subnets,
         youtube_ingest_direct: options.youtube_ingest_direct,
         dns_cache_hours: options.dns_cache_hours,
+        protected_fingerprint: fingerprint_protected_ips(protected_ips),
+        requested_domains: domains_needing_client_dns(list, options.youtube_ingest_direct),
         text: list.raw_text.clone(),
         dns: PreparedDnsDoc {
             updated_at: dns.updated_at.clone(),
             addresses: addrs,
             previous_addresses: prev,
             cached: dns.cached,
+            complete: dns.complete,
         },
     };
     atomic_write_private(path, &json_bytes(&doc)?)
@@ -891,8 +1041,8 @@ pub fn load_prepared_plan(
     }
 
     let allowed: HashSet<&str> = list.domains.iter().map(String::as_str).collect();
-    let addresses = validate_prepared_address_map(&saved.dns.addresses, &allowed)?;
-    let previous = validate_prepared_address_map(&saved.dns.previous_addresses, &allowed)?;
+    let mut addresses = validate_prepared_address_map(&saved.dns.addresses, &allowed)?;
+    let mut previous = validate_prepared_address_map(&saved.dns.previous_addresses, &allowed)?;
 
     let updated_dt = DateTime::parse_from_rfc3339(&saved.dns.updated_at).map_err(|_| {
         AppError::Update("Некорректное время DNS в подготовленном плане.".to_string())
@@ -908,15 +1058,39 @@ pub fn load_prepared_plan(
     } else {
         15
     };
-    let dns = if dns_age.num_minutes() >= max_age_mins {
-        let need_dns = domains_needing_client_dns(&list, options.youtube_ingest_direct);
+    let need_dns = domains_needing_client_dns(&list, options.youtube_ingest_direct);
+    let prep_set: HashSet<&str> = saved.requested_domains.iter().map(String::as_str).collect();
+    let missing_dns: Vec<String> = need_dns
+        .iter()
+        .filter(|d| !prep_set.contains(d.as_str()))
+        .cloned()
+        .collect();
+    let fingerprint_changed = !saved.protected_fingerprint.is_empty()
+        && saved.protected_fingerprint != fingerprint_protected_ips(protected_ips);
+
+    let dns = if dns_age.num_minutes() >= max_age_mins || !saved.dns.complete {
         resolve_client_domains(&need_dns, cache_path, options.dns_cache_hours, 45, 24)
+    } else if (fingerprint_changed || saved.requested_domains.is_empty()) && !missing_dns.is_empty()
+    {
+        let delta = resolve_client_domains(&missing_dns, cache_path, 0, 30, 16);
+        addresses.extend(delta.addresses);
+        for (k, v) in delta.previous_addresses {
+            previous.entry(k).or_insert(v);
+        }
+        DnsResolution {
+            addresses,
+            previous_addresses: previous,
+            updated_at: saved.dns.updated_at,
+            cached: false,
+            complete: delta.complete,
+        }
     } else {
         DnsResolution {
             addresses,
             previous_addresses: previous,
             updated_at: saved.dns.updated_at,
             cached: saved.dns.cached,
+            complete: saved.dns.complete,
         }
     };
     println!("Использую список и DNS из предварительной проверки установщика.");
@@ -1033,6 +1207,22 @@ pub fn recover_pending_transaction(
     allow_vpn_reconnect: bool,
     keep_clients_open: bool,
 ) -> Result<()> {
+    recover_pending_transaction_with_policy(
+        backend,
+        state_dir,
+        allow_vpn_reconnect,
+        keep_clients_open,
+        false,
+    )
+}
+
+fn recover_pending_transaction_with_policy(
+    backend: &dyn PlatformBackend,
+    state_dir: &Path,
+    allow_vpn_reconnect: bool,
+    keep_clients_open: bool,
+    no_restart: bool,
+) -> Result<()> {
     let journal_path = state_dir.join(backend.journal_filename());
     if !journal_path.exists() {
         return Ok(());
@@ -1049,12 +1239,24 @@ pub fn recover_pending_transaction(
             journal_path.display()
         ))
     })?;
+    if journal.version != 1 {
+        return Err(AppError::Update(format!(
+            "неподдерживаемая версия transaction journal: {}",
+            journal.version
+        )));
+    }
     let saved_session = parse_journal_session(&journal.session)?;
     let managed_path = state_dir.join(backend.managed_filename());
 
     if journal.phase == "stopping" || journal.phase == "restoring" {
+        if no_restart && (saved_session.gui_running || saved_session.connected) {
+            return Err(AppError::Update(
+                "Указан --no-restart, но требуется перезапуск AmneziaVPN для завершения прерванной транзакции."
+                    .to_string(),
+            ));
+        }
         backend.restore_amnezia(&saved_session)?;
-        let _ = fs::remove_file(&journal_path);
+        remove_file_if_exists(&journal_path)?;
         println!("Восстановлена AmneziaVPN после прерванной подготовки");
         return Ok(());
     }
@@ -1066,38 +1268,15 @@ pub fn recover_pending_transaction(
         )));
     }
 
-    let previous_managed = journal.previous_managed.ok_or_else(|| {
+    let previous_managed = journal.previous_managed.clone().ok_or_else(|| {
         AppError::Update("transaction journal содержит неполный managed state".to_string())
     })?;
-    let desired_managed = journal.desired_managed.unwrap_or_default();
+    let desired_managed = journal.desired_managed.clone().ok_or_else(|| {
+        AppError::Update("transaction journal не содержит desired_managed".to_string())
+    })?;
 
-    let current_state = backend.read_routing_state()?;
-    let current_session = backend.inspect_session(saved_session.server_index)?;
-
-    if let Some(ref desired_st) = journal.desired_state {
-        if &current_state == desired_st {
-            atomic_write_private(&managed_path, &json_bytes(&desired_managed)?)?;
-            let _ = fs::remove_file(state_dir.join("deferred-update.json"));
-            let _ = fs::remove_file(state_dir.join("deferred-import.json"));
-            backend.restore_amnezia(&saved_session)?;
-            let _ = fs::remove_file(&journal_path);
-            println!("Восстановлен commit незавершённой routing-транзакции");
-            return Ok(());
-        }
-    }
-    if let Some(ref prev_st) = journal.previous_state {
-        if &current_state == prev_st {
-            atomic_write_private(&managed_path, &json_bytes(&previous_managed)?)?;
-            backend.restore_amnezia(&saved_session)?;
-            let _ = fs::remove_file(&journal_path);
-            println!("Отменена незавершённая routing-транзакция");
-            return Ok(());
-        }
-    }
-
-    // Требуется реальный откат настроек
-    let raw_backup = if let Some(inline) = journal.raw_backup {
-        inline
+    let raw_backup = if let Some(ref inline) = journal.raw_backup {
+        inline.clone()
     } else if let Some(ref backup_file) = journal.backup {
         let p = Path::new(backup_file);
         if !p.is_file() {
@@ -1115,7 +1294,71 @@ pub fn recover_pending_transaction(
         ));
     };
 
+    let current_state_opt = backend.read_routing_state().ok();
+    let current_session = backend.inspect_session(saved_session.server_index)?;
+    let pre_hash = match journal.protected_hash.clone() {
+        Some(h) => h,
+        None => backend.protected_servers_hash()?,
+    };
+
+    if let (Some(current_state), Some(desired_st)) = (&current_state_opt, &journal.desired_state) {
+        if current_state == desired_st && backend.protected_servers_hash()? == pre_hash {
+            atomic_write_private(&managed_path, &json_bytes(&desired_managed)?)?;
+            remove_file_if_exists(&state_dir.join("deferred-update.json"))?;
+            remove_file_if_exists(&state_dir.join("deferred-import.json"))?;
+            if !(no_restart && !saved_session.gui_running && !saved_session.connected) {
+                backend.restore_amnezia(&saved_session)?;
+            }
+            remove_file_if_exists(&journal_path)?;
+            println!("Восстановлен commit незавершённой routing-транзакции");
+            return Ok(());
+        }
+    }
+    if let (Some(current_state), Some(prev_st)) = (&current_state_opt, &journal.previous_state) {
+        if current_state == prev_st && backend.protected_servers_hash()? == pre_hash {
+            atomic_write_private(&managed_path, &json_bytes(&previous_managed)?)?;
+            if !(no_restart && !saved_session.gui_running && !saved_session.connected) {
+                backend.restore_amnezia(&saved_session)?;
+            }
+            remove_file_if_exists(&journal_path)?;
+            println!("Отменена незавершённая routing-транзакция");
+            return Ok(());
+        }
+    }
+
+    // Сохраняем независимые ручные записи, которые пользователь мог добавить после сбоя (3-way).
+    let mut post_crash_manual: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(ref cur) = current_state_opt {
+        let prev_keys: HashSet<&str> = journal
+            .previous_state
+            .as_ref()
+            .map(|s| s.sites.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let des_keys: HashSet<&str> = journal
+            .desired_state
+            .as_ref()
+            .map(|s| s.sites.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let owned_union: HashSet<&str> = previous_managed
+            .iter()
+            .chain(desired_managed.iter())
+            .map(String::as_str)
+            .collect();
+        for (k, v) in &cur.sites {
+            if !prev_keys.contains(k.as_str())
+                && !des_keys.contains(k.as_str())
+                && !owned_union.contains(k.as_str())
+            {
+                post_crash_manual.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if no_restart {
+        backend.validate_session_for_mutation(&current_session, true)?;
+    }
     assert_safe_amnezia_restart(&current_session, allow_vpn_reconnect)?;
+    backend.validate_session_for_mutation(&current_session, no_restart)?;
     backend.close_privacy_clients(state_dir, keep_clients_open, allow_vpn_reconnect)?;
 
     let recovery_session = if current_session.gui_running || current_session.connected {
@@ -1124,24 +1367,30 @@ pub fn recover_pending_transaction(
         saved_session
     };
 
-    let pre_hash = journal
-        .protected_hash
-        .unwrap_or(backend.protected_servers_hash()?);
-
     let mut stop_attempted = false;
-    if current_session.gui_running || current_session.connected {
+    if !no_restart && (current_session.gui_running || current_session.connected) {
         stop_attempted = true;
-        backend.stop_amnezia(
+        if let Err(stop_err) = backend.stop_amnezia(
             &current_session,
             state_dir,
             keep_clients_open,
             allow_vpn_reconnect,
-        )?;
+        ) {
+            let _ = backend.restore_amnezia(&current_session);
+            return Err(stop_err);
+        }
     }
 
     let rollback_result = (|| -> Result<()> {
         backend.assert_amnezia_stopped(state_dir, keep_clients_open, allow_vpn_reconnect)?;
         backend.restore_raw_settings(&raw_backup, &pre_hash)?;
+        if !post_crash_manual.is_empty() {
+            let mut merged_prev = backend.read_routing_state()?;
+            for (k, v) in post_crash_manual {
+                merged_prev.sites.entry(k).or_insert(v);
+            }
+            backend.write_and_verify_routing_state(&merged_prev, &pre_hash)?;
+        }
         backend.assert_amnezia_stopped(state_dir, keep_clients_open, allow_vpn_reconnect)?;
         atomic_write_private(&managed_path, &json_bytes(&previous_managed)?)?;
         let restoring_journal = TransactionJournal {
@@ -1160,16 +1409,13 @@ pub fn recover_pending_transaction(
         Ok(())
     })();
 
-    let restore_res =
-        if stop_attempted || recovery_session.gui_running || recovery_session.connected {
-            backend.restore_amnezia(&recovery_session)
-        } else {
-            Ok(())
-        };
-
     rollback_result?;
-    restore_res?;
-    let _ = fs::remove_file(&journal_path);
+
+    if !no_restart && (stop_attempted || recovery_session.gui_running || recovery_session.connected)
+    {
+        backend.restore_amnezia(&recovery_session)?;
+    }
+    remove_file_if_exists(&journal_path)?;
     println!("Выполнен rollback незавершённой routing-транзакции");
     Ok(())
 }
@@ -1184,6 +1430,7 @@ pub fn execute_routing_transaction(
     let managed_path = state_dir.join(backend.managed_filename());
     let journal_path = state_dir.join(backend.journal_filename());
 
+    let protected_ips = load_protected_ips(&state_dir.join("protected-ips.json"))?;
     let current = backend.read_routing_state()?;
     let previous_managed = load_string_list(&managed_path)?;
     let desired_sites = merge_desired_sites(
@@ -1193,6 +1440,7 @@ pub fn execute_routing_transaction(
         domain_addresses,
         options.replace_all,
     )?;
+    validate_sites_against_protected_ips(&desired_sites, &protected_ips)?;
     let owned_entries = compute_owned_entries(
         &current.sites,
         &previous_managed,
@@ -1210,8 +1458,8 @@ pub fn execute_routing_transaction(
     if current == desired_state {
         atomic_write_private(&managed_path, &json_bytes(&owned_entries)?)?;
         if !options.apply_deferred {
-            let _ = fs::remove_file(state_dir.join("deferred-update.json"));
-            let _ = fs::remove_file(state_dir.join("deferred-import.json"));
+            remove_file_if_exists(&state_dir.join("deferred-update.json"))?;
+            remove_file_if_exists(&state_dir.join("deferred-import.json"))?;
         }
         return Ok((false, manual_count));
     }
@@ -1253,7 +1501,10 @@ pub fn execute_routing_transaction(
             options.allow_vpn_reconnect,
         ) {
             if matches!(err, AppError::SessionChanged(_)) {
-                let _ = fs::remove_file(&journal_path);
+                let _ = remove_file_if_exists(&journal_path);
+            } else {
+                let _ = backend.restore_amnezia(&session);
+                let _ = remove_file_if_exists(&journal_path);
             }
             return Err(err);
         }
@@ -1276,6 +1527,7 @@ pub fn execute_routing_transaction(
             domain_addresses,
             options.replace_all,
         )?;
+        validate_sites_against_protected_ips(&fresh_desired_sites, &protected_ips)?;
         let fresh_owned = compute_owned_entries(
             &fresh_current.sites,
             &previous_managed,
@@ -1319,10 +1571,8 @@ pub fn execute_routing_transaction(
                 options.allow_vpn_reconnect,
             )?;
             atomic_write_private(&managed_path, &json_bytes(&fresh_owned)?)?;
-            if !options.apply_deferred {
-                let _ = fs::remove_file(state_dir.join("deferred-update.json"));
-                let _ = fs::remove_file(state_dir.join("deferred-import.json"));
-            }
+            remove_file_if_exists(&state_dir.join("deferred-update.json"))?;
+            remove_file_if_exists(&state_dir.join("deferred-import.json"))?;
             route_resolved = true;
             Ok(())
         })();
@@ -1360,21 +1610,23 @@ pub fn execute_routing_transaction(
         Ok(fresh_manual)
     })();
 
-    if route_resolved {
-        let restoring_journal = TransactionJournal {
-            version: 1,
-            phase: "restoring".to_string(),
-            session: serde_json::to_value(&session)?,
-            raw_backup: None,
-            backup: None,
-            previous_state: None,
-            desired_state: None,
-            previous_managed: None,
-            desired_managed: None,
-            protected_hash: None,
-        };
-        let _ = atomic_write_private(&journal_path, &json_bytes(&restoring_journal)?);
+    if !route_resolved {
+        return tx_outcome.map(|m| (true, m));
     }
+
+    let restoring_journal = TransactionJournal {
+        version: 1,
+        phase: "restoring".to_string(),
+        session: serde_json::to_value(&session)?,
+        raw_backup: None,
+        backup: None,
+        previous_state: None,
+        desired_state: None,
+        previous_managed: None,
+        desired_managed: None,
+        protected_hash: None,
+    };
+    atomic_write_private(&journal_path, &json_bytes(&restoring_journal)?)?;
 
     let restore_outcome = if stop_attempted {
         backend.restore_amnezia(&session)
@@ -1382,8 +1634,8 @@ pub fn execute_routing_transaction(
         Ok(())
     };
 
-    if route_resolved && restore_outcome.is_ok() {
-        let _ = fs::remove_file(&journal_path);
+    if restore_outcome.is_ok() {
+        remove_file_if_exists(&journal_path)?;
     }
     let final_manual = tx_outcome?;
     restore_outcome?;
@@ -1405,6 +1657,8 @@ struct DeferredUpdateDoc {
     #[serde(default)]
     entry_count: usize,
     entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    domain_addresses: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     deferred_at: String,
     #[serde(default)]
@@ -1415,6 +1669,11 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     if options.keep_clients_open && !options.allow_vpn_reconnect {
         return Err(AppError::Update(
             "--keep-clients-open требует разового --allow-vpn-reconnect".to_string(),
+        ));
+    }
+    if options.dry_run && options.recover_only {
+        return Err(AppError::Update(
+            "--dry-run и --recover-only нельзя совмещать.".to_string(),
         ));
     }
     if options.apply_deferred
@@ -1447,12 +1706,13 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         .unwrap_or_else(|| backend.default_state_dir());
     let deferred_path = state_dir.join("deferred-update.json");
     let deferred_import_path = state_dir.join("deferred-import.json");
+    let journal_check_path = state_dir.join(backend.journal_filename());
     let status_path = state_dir.join("status.json");
     let dns_cache_path = state_dir.join("dns-cache.json");
     let import_snapshot_path = state_dir.join("amnezia-split-routes.json");
 
-    // Быстрый выход без аллокаций и блокировок, если отложенного обновления нет.
-    if options.apply_deferred && !deferred_path.is_file() {
+    // Быстрый выход без аллокаций и блокировок, только если нет ни отложенного обновления, ни незавершённого журнала.
+    if options.apply_deferred && !deferred_path.is_file() && !journal_check_path.is_file() {
         return Ok(());
     }
 
@@ -1486,11 +1746,12 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     };
 
     if !options.dry_run {
-        recover_pending_transaction(
+        recover_pending_transaction_with_policy(
             backend,
             &state_dir,
             options.allow_vpn_reconnect,
             options.keep_clients_open,
+            options.no_restart,
         )?;
     }
     if options.recover_only {
@@ -1513,7 +1774,10 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         let raw = fs::read_to_string(&deferred_path)?;
         let deferred: DeferredUpdateDoc = serde_json::from_str(strip_utf8_bom(&raw))
             .map_err(|_| AppError::Update("Некорректный файл deferred-update.json".to_string()))?;
-        if deferred.version != 1 || deferred.entries.is_empty() {
+        if deferred.version != 1
+            || deferred.entries.is_empty()
+            || (deferred.entry_count != 0 && deferred.entry_count != deferred.entries.len())
+        {
             return Err(AppError::Update(
                 "Некорректный файл deferred-update.json".to_string(),
             ));
@@ -1524,7 +1788,9 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         for raw_entry in &deferred.entries {
             let trimmed = raw_entry.trim();
             if trimmed.is_empty() {
-                continue;
+                return Err(AppError::Update(
+                    "Пустая запись в deferred-update.json".to_string(),
+                ));
             }
             if let Some(pos) = PRIVATE_SUBNET_RANGES.iter().position(|&r| r == trimmed) {
                 has_local_sub[pos] = true;
@@ -1584,14 +1850,31 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 "Недопустимое число публичных записей в deferred-update.json: {eff_routes}"
             )));
         }
+        let mut validated_dom_addrs = BTreeMap::new();
+        for (dom, ips) in &deferred.domain_addresses {
+            if deferred_domains.contains(dom) {
+                let clean: Vec<String> = filter_public_ipv4_strings(ips)
+                    .into_iter()
+                    .filter(|s| {
+                        parse_canonical_ipv4(s)
+                            .map(|ip| !protected_ips.contains(&ip))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !clean.is_empty() {
+                    validated_dom_addrs.insert(dom.clone(), clean);
+                }
+            }
+        }
         let local_subs: Vec<String> = PRIVATE_SUBNET_RANGES
             .iter()
             .enumerate()
             .filter(|&(i, _)| has_local_sub[i])
             .map(|(_, &r)| r.to_string())
             .collect();
-        let mut validated_entries =
-            Vec::with_capacity(deferred_domains.len() + carved_public.len() + local_subs.len());
+        let domain_cnt = deferred_domains.len();
+        let cidr_cnt = carved_public.len();
+        let mut validated_entries = Vec::with_capacity(domain_cnt + cidr_cnt + local_subs.len());
         validated_entries.extend(deferred_domains);
         validated_entries.extend(carved_public.iter().map(ToString::to_string));
         validated_entries.extend(local_subs.iter().cloned());
@@ -1602,14 +1885,21 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
             backend,
             &state_dir,
             &validated_entries,
-            &BTreeMap::new(),
+            &validated_dom_addrs,
             &effective_opts,
         )?;
+
+        let import_items: Vec<serde_json::Value> = validated_entries
+            .iter()
+            .map(|e| serde_json::json!({ "hostname": e, "ip": "" }))
+            .collect();
+        atomic_write_private(&import_snapshot_path, &json_bytes(&import_items)?)?;
 
         let mut status = IndexMap::new();
         status.insert("changed", serde_json::json!(changed));
         status.insert("source", serde_json::json!(deferred.source));
-        status.insert("cidr_count", serde_json::json!(validated_entries.len()));
+        status.insert("domain_count", serde_json::json!(domain_cnt));
+        status.insert("cidr_count", serde_json::json!(cidr_cnt));
         status.insert("effective_route_count", serde_json::json!(eff_routes));
         status.insert("active_routes_verified", serde_json::json!(false));
         status.insert("local_subnets", serde_json::json!(local_subs));
@@ -1618,10 +1908,10 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         status.insert("app_version", serde_json::json!(app_version));
         status.insert("updated_at", serde_json::json!(Utc::now().to_rfc3339()));
         atomic_write_private(&status_path, &json_bytes(&status)?)?;
-        let _ = fs::remove_file(&deferred_path);
-        let _ = fs::remove_file(&deferred_import_path);
+        remove_file_if_exists(&deferred_path)?;
+        remove_file_if_exists(&deferred_import_path)?;
         println!(
-            "Отложенный список RU Direct применён до запуска VPN: {} записей.",
+            "Отложенный список RU Direct применён до запуска VPN: {} записей (ручных сохранено: {manual_count}).",
             validated_entries.len()
         );
         return Ok(());
@@ -1700,12 +1990,8 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
             dns.addresses.len(),
             dns.cached
         );
-        let current_sites = backend
-            .read_routing_state()
-            .map(|s| s.sites)
-            .unwrap_or_default();
-        let prev_managed =
-            load_string_list(&state_dir.join(backend.managed_filename())).unwrap_or_default();
+        let current_sites = backend.read_routing_state()?.sites;
+        let prev_managed = load_string_list(&state_dir.join(backend.managed_filename()))?;
         let plan = compute_compacted_route_plan(
             &list,
             dns,
@@ -1747,42 +2033,134 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         (combined, None, skipped)
     };
 
+    let effective_domain_addresses: BTreeMap<String, Vec<String>> = if use_compaction {
+        BTreeMap::new()
+    } else {
+        let kept_doms: HashSet<&str> = list.domains.iter().map(String::as_str).collect();
+        list.domain_addresses
+            .iter()
+            .filter(|(k, _)| kept_doms.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+
     if options.dry_run {
         if let Some(ref prep_path) = options.prepared_plan {
-            if let Some(ref dns) = dns_opt {
-                save_prepared_plan(prep_path, &source, options, &list, dns)?;
-            }
+            let empty_dns = DnsResolution {
+                addresses: BTreeMap::new(),
+                previous_addresses: BTreeMap::new(),
+                updated_at: Utc::now().to_rfc3339(),
+                cached: false,
+                complete: true,
+            };
+            save_prepared_plan(
+                prep_path,
+                &source,
+                options,
+                &list,
+                dns_opt.as_ref().unwrap_or(&empty_dns),
+                &protected_ips,
+            )?;
         }
         return Ok(());
     }
 
-    if let (Some(dns), Some(plan)) = (&dns_opt, &plan_opt) {
+    let write_dns_cache = |dns: &DnsResolution, plan: &ManagedRoutePlan| -> Result<()> {
+        let mut merged_history: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Ok(raw) = fs::read_to_string(&dns_cache_path) {
+            if let Ok(prev_cache) = serde_json::from_str::<DnsCacheDoc>(strip_utf8_bom(&raw)) {
+                for (k, v) in prev_cache.addresses {
+                    let clean = filter_public_ipv4_strings(&v);
+                    if !clean.is_empty() {
+                        merged_history.insert(k, clean);
+                    }
+                }
+                for (k, v) in prev_cache.last_known_addresses {
+                    let clean = filter_public_ipv4_strings(&v);
+                    if !clean.is_empty() {
+                        merged_history.insert(k, clean);
+                    }
+                }
+            }
+        }
+        for (k, v) in &plan.domain_addresses {
+            let clean = filter_public_ipv4_strings(v);
+            if !clean.is_empty() {
+                merged_history.insert(k.clone(), clean);
+            }
+        }
+        while merged_history.len() > MAX_ENTRIES {
+            if let Some(first_key) = merged_history.keys().next().cloned() {
+                merged_history.remove(&first_key);
+            } else {
+                break;
+            }
+        }
         let need_dns = domains_needing_client_dns(&list, options.youtube_ingest_direct);
         let cache_doc = DnsCacheDoc {
             version: 1,
             updated_at: dns.updated_at.clone(),
-            domains: need_dns,
+            domains: if dns.complete { need_dns } else { Vec::new() },
             addresses: dns.addresses.clone(),
-            last_known_addresses: plan.domain_addresses.clone(),
+            last_known_addresses: merged_history,
+            complete: dns.complete,
         };
-        atomic_write_private(&dns_cache_path, &json_bytes(&cache_doc)?)?;
-    }
+        atomic_write_private(&dns_cache_path, &json_bytes(&cache_doc)?)
+    };
 
     let prev_deferred_state: Option<(Vec<String>, bool)> = fs::read_to_string(&deferred_path)
         .ok()
         .and_then(|s| serde_json::from_str::<DeferredUpdateDoc>(strip_utf8_bom(&s)).ok())
         .map(|d| (d.entries, d.replace_all));
 
-    let tx_res =
-        execute_routing_transaction(backend, &state_dir, &entries, &BTreeMap::new(), options);
+    let tx_res = execute_routing_transaction(
+        backend,
+        &state_dir,
+        &entries,
+        &effective_domain_addresses,
+        options,
+    );
 
     let (changed, manual_count) = match tx_res {
-        Ok(pair) => pair,
+        Ok(pair) => {
+            if let (Some(dns), Some(plan)) = (&dns_opt, &plan_opt) {
+                write_dns_cache(dns, plan)?;
+            }
+            pair
+        }
         Err(AppError::UpdateDeferred(reason)) => {
+            if let (Some(dns), Some(plan)) = (&dns_opt, &plan_opt) {
+                write_dns_cache(dns, plan)?;
+            }
             let now_iso = Utc::now().to_rfc3339();
-            let import_items: Vec<serde_json::Value> = entries
+            let cur_sites = backend
+                .read_routing_state()
+                .map(|s| s.sites)
+                .unwrap_or_default();
+            let prev_m =
+                load_string_list(&state_dir.join(backend.managed_filename())).unwrap_or_default();
+            let merged_for_import = merge_desired_sites(
+                &cur_sites,
+                &prev_m,
+                &entries,
+                &effective_domain_addresses,
+                options.replace_all,
+            )
+            .unwrap_or_else(|_| {
+                entries
+                    .iter()
+                    .map(|e| (e.clone(), Vec::new()))
+                    .collect::<BTreeMap<_, _>>()
+            });
+            let import_items: Vec<serde_json::Value> = merged_for_import
                 .iter()
-                .map(|e| serde_json::json!({ "hostname": e, "ip": "" }))
+                .map(|(host, ips)| {
+                    if ips.is_empty() {
+                        serde_json::json!({ "hostname": host, "ip": "" })
+                    } else {
+                        serde_json::json!({ "hostname": host, "ip": ips[0], "ips": ips })
+                    }
+                })
                 .collect();
             atomic_write_private(&deferred_import_path, &json_bytes(&import_items)?)?;
 
@@ -1794,6 +2172,7 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 replace_all: options.replace_all,
                 entry_count: entries.len(),
                 entries: entries.clone(),
+                domain_addresses: effective_domain_addresses.clone(),
                 deferred_at: now_iso.clone(),
                 checked_at: now_iso,
             };
@@ -1814,15 +2193,18 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
         Err(other) => return Err(other),
     };
 
-    if use_compaction {
-        atomic_write_private(&import_snapshot_path, list.raw_text.as_bytes())?;
-    } else {
-        let import_items: Vec<serde_json::Value> = entries
-            .iter()
-            .map(|e| serde_json::json!({ "hostname": e, "ip": "" }))
-            .collect();
-        atomic_write_private(&import_snapshot_path, &json_bytes(&import_items)?)?;
-    }
+    let effective_import_items: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            if let Some(ips) = effective_domain_addresses.get(e) {
+                if !ips.is_empty() {
+                    return serde_json::json!({ "hostname": e, "ip": ips[0], "ips": ips });
+                }
+            }
+            serde_json::json!({ "hostname": e, "ip": "" })
+        })
+        .collect();
+    atomic_write_private(&import_snapshot_path, &json_bytes(&effective_import_items)?)?;
 
     let mut status = IndexMap::new();
     status.insert("changed", serde_json::json!(changed));
@@ -1874,8 +2256,8 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     status.insert("updated_at", serde_json::json!(Utc::now().to_rfc3339()));
 
     atomic_write_private(&status_path, &json_bytes(&status)?)?;
-    let _ = fs::remove_file(&deferred_path);
-    let _ = fs::remove_file(&deferred_import_path);
+    remove_file_if_exists(&deferred_path)?;
+    remove_file_if_exists(&deferred_import_path)?;
 
     if changed {
         println!(

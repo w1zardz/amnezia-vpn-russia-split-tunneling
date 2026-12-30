@@ -809,6 +809,7 @@ fn windows_dns_compaction_prepared_plan_and_protected_ips() {
             ),
         ]),
         last_known_addresses: BTreeMap::new(),
+        complete: true,
     };
     fs::write(&cache_path, json_bytes(&fresh_cache).unwrap()).unwrap();
 
@@ -837,7 +838,7 @@ fn windows_dns_compaction_prepared_plan_and_protected_ips() {
         dns_cache_hours: 6,
         ..Default::default()
     };
-    save_prepared_plan(&prep_file, "src-a", &opts, &parsed, &dns).unwrap();
+    save_prepared_plan(&prep_file, "src-a", &opts, &parsed, &dns, &BTreeSet::new()).unwrap();
     let (loaded_list, loaded_dns) =
         load_prepared_plan(&prep_file, "src-a", &opts, &BTreeSet::new(), &cache_path).unwrap();
     assert_eq!(loaded_list.cidrs.len(), parsed.cidrs.len());
@@ -1669,6 +1670,7 @@ fn round4_cli_conflict_bounded_collapse_deferred_replace_all_and_prepared_plan_f
             ),
         ]),
         last_known_addresses: BTreeMap::new(),
+        complete: true,
     };
     fs::write(&cache_path, json_bytes(&cache_doc).unwrap()).unwrap();
 
@@ -1686,7 +1688,15 @@ fn round4_cli_conflict_bounded_collapse_deferred_replace_all_and_prepared_plan_f
         dns_cache_hours: 24,
         ..Default::default()
     };
-    save_prepared_plan(&prep_path, "lite.json", &lite_opts, &lite_parsed, &lite_dns).unwrap();
+    save_prepared_plan(
+        &prep_path,
+        "lite.json",
+        &lite_opts,
+        &lite_parsed,
+        &lite_dns,
+        &BTreeSet::new(),
+    )
+    .unwrap();
     let (loaded_list, loaded_dns) = load_prepared_plan(
         &prep_path,
         "lite.json",
@@ -1747,8 +1757,8 @@ fn claude_cli_entrypoint_resolves_symlinks_and_relative_paths() {
 #[test]
 fn macos_corefoundation_preferences_and_exited_pid_isolation_test() {
     use amnezia_route_sync::platform::macos::{
-        RawMacSnapshot, cf_read_raw_snapshot, cf_read_routing_state, cf_write_raw_snapshot,
-        cf_write_routing_state, pid_executable_path,
+        RawMacScalar, RawMacSnapshot, cf_read_raw_snapshot, cf_read_routing_state,
+        cf_write_raw_snapshot, cf_write_routing_state, pid_executable_path,
     };
 
     let domain = format!(
@@ -1766,6 +1776,8 @@ fn macos_corefoundation_preferences_and_exited_pid_isolation_test() {
                     version: 2,
                     sites_present: false,
                     single_string_keys: BTreeSet::new(),
+                    raw_mode: None,
+                    raw_enabled: None,
                     state: RoutingState {
                         sites: BTreeMap::new(),
                         mode: None,
@@ -1801,6 +1813,8 @@ fn macos_corefoundation_preferences_and_exited_pid_isolation_test() {
         version: 2,
         sites_present: true,
         single_string_keys: single_keys.clone(),
+        raw_mode: Some(RawMacScalar::Int32(ROUTE_MODE_VPN_ALL_EXCEPT_SITES)),
+        raw_enabled: Some(RawMacScalar::Bool(true)),
         state: RoutingState {
             sites: seed_sites.clone(),
             mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
@@ -1881,4 +1895,295 @@ fn round5_analyze_log_attempts_limit_and_startup_disable_app_split_cli() {
         }) => assert!(disable_app_split),
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn round6_manual_entries_preserved_in_lite_dns_cache_qt_ini_and_nsmb() {
+    use amnezia_route_sync::platform::common::{
+        SmbPatchOutcome, hash_linux_conf_servers_section, patch_nsmb_conf, unpatch_nsmb_conf,
+        wired_beats_optional_competitors,
+    };
+    use amnezia_route_sync::qt::{patch_qt_ini_section, read_qt_ini_value};
+    use amnezia_route_sync::sync::{
+        compute_owned_entries, count_manual_entries, merge_desired_sites,
+    };
+
+    // 1. User's manual entries (custom IPs + manual domain with saved IPs) are 100% preserved
+    // across Full -> Lite transitions and never hijacked into managed-entries!
+    let mut current = BTreeMap::from([
+        ("198.51.100.7/32".to_string(), Vec::new()),
+        (
+            "manual.example.org".to_string(),
+            vec!["203.0.113.55".to_string()],
+        ),
+        ("77.88.0.0/18".to_string(), Vec::new()),
+        ("95.213.0.0/16".to_string(), Vec::new()),
+    ]);
+    let prev_full_managed = vec!["77.88.0.0/18".to_string(), "95.213.0.0/16".to_string()];
+    assert_eq!(count_manual_entries(&current, &prev_full_managed), 2);
+
+    // Switch to --lite (drops 95.213.0.0/16, keeps 77.88.0.0/18, and even overlaps manual.example.org!)
+    let lite_entries = vec!["77.88.0.0/18".to_string(), "manual.example.org".to_string()];
+    let snap_addrs = BTreeMap::from([(
+        "manual.example.org".to_string(),
+        vec!["203.0.113.99".to_string()],
+    )]);
+    let desired_lite = merge_desired_sites(
+        &current,
+        &prev_full_managed,
+        &lite_entries,
+        &snap_addrs,
+        false,
+    )
+    .unwrap();
+    let owned_lite = compute_owned_entries(&current, &prev_full_managed, &lite_entries, false);
+
+    // Manual IP kept, manual domain kept WITH USER'S ORIGINAL IP (.55, not overwritten by .99) and NOT hijacked into owned_lite!
+    assert!(desired_lite.contains_key("198.51.100.7/32"));
+    assert_eq!(
+        desired_lite.get("manual.example.org").unwrap(),
+        &vec!["203.0.113.55".to_string()]
+    );
+    assert!(!desired_lite.contains_key("95.213.0.0/16"));
+    assert_eq!(owned_lite, vec!["77.88.0.0/18".to_string()]);
+    assert_eq!(count_manual_entries(&desired_lite, &owned_lite), 2);
+
+    // Even if a subsequent list drops manual.example.org, it STILL survives because owned_lite never claimed it!
+    current = desired_lite;
+    let next_entries = vec!["77.88.0.0/18".to_string()];
+    let desired_next = merge_desired_sites(
+        &current,
+        &owned_lite,
+        &next_entries,
+        &BTreeMap::new(),
+        false,
+    )
+    .unwrap();
+    assert!(desired_next.contains_key("manual.example.org"));
+    assert!(desired_next.contains_key("198.51.100.7/32"));
+
+    // 2. Per-domain fallback merge in resolve_client_domains (P1-04) & incomplete DNS outage not cached (P1-02)
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_path = tmp.path().join("dns-cache.json");
+    let partial_cache = DnsCacheDoc {
+        version: 1,
+        updated_at: Utc::now().to_rfc3339(),
+        domains: vec!["a.example.ru".to_string(), "b.example.ru".to_string()],
+        addresses: BTreeMap::from([
+            ("a.example.ru".to_string(), vec!["77.88.55.60".to_string()]),
+            ("b.example.ru".to_string(), vec!["77.88.55.61".to_string()]),
+        ]),
+        // Only a.example.ru is in last_known_addresses — b.example.ru must still inherit fallback from addresses!
+        last_known_addresses: BTreeMap::from([(
+            "a.example.ru".to_string(),
+            vec!["77.88.55.70".to_string()],
+        )]),
+        complete: false,
+    };
+    fs::write(&cache_path, json_bytes(&partial_cache).unwrap()).unwrap();
+    let empty_res = resolve_client_domains(&[], &cache_path, 6, 1, 1);
+    assert_eq!(
+        empty_res.previous_addresses.get("a.example.ru").unwrap(),
+        &vec!["77.88.55.70".to_string()]
+    );
+    assert_eq!(
+        empty_res.previous_addresses.get("b.example.ru").unwrap(),
+        &vec!["77.88.55.61".to_string()]
+    );
+    // Because complete == false, a non-empty lookup must NOT treat partial_cache as a fresh cache hit
+    let retry_res = resolve_client_domains(
+        &["nonexistent-test-domain.invalid".to_string()],
+        &cache_path,
+        6,
+        2,
+        1,
+    );
+    assert!(!retry_res.cached);
+    assert!(!retry_res.complete);
+
+    // 3. Qt INI section comments (L1, L4) and %5C percent-encoded keys (L2)
+    let ini_with_comments = "\
+[General]\n\
+Conf%5CrouteMode=1\n\
+\n\
+[Servers] ; protected servers comment\n\
+defaultServerIndex=0\n\
+\n\
+[Conf] ; routing section comment\n\
+sitesSplitTunnelingEnabled=false\n";
+    assert_eq!(
+        read_qt_ini_value(ini_with_comments, "Conf", "routeMode").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        read_qt_ini_value(ini_with_comments, "Conf", "sitesSplitTunnelingEnabled").as_deref(),
+        Some("false")
+    );
+    let srv_hash_before = hash_linux_conf_servers_section(ini_with_comments);
+    assert_ne!(srv_hash_before, hash_linux_conf_servers_section(""));
+    let patched_ini = patch_qt_ini_section(
+        ini_with_comments,
+        "Conf",
+        &[
+            ("routeMode", Some("2")),
+            ("sitesSplitTunnelingEnabled", Some("true")),
+        ],
+    );
+    assert!(!patched_ini.contains("Conf%5CrouteMode"));
+    assert_eq!(
+        read_qt_ini_value(&patched_ini, "Conf", "routeMode").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        hash_linux_conf_servers_section(&patched_ini),
+        srv_hash_before
+    );
+
+    // 4. unpatch_nsmb_conf preserves [default] if the user later added their own setting under it (M8)
+    let SmbPatchOutcome::Patched(fresh_nsmb) = patch_nsmb_conf(None) else {
+        panic!("expected Patched");
+    };
+    assert_eq!(unpatch_nsmb_conf(&fresh_nsmb), None);
+    let user_extended = format!("{fresh_nsmb}signing_required=no\n");
+    let unpatched_user = unpatch_nsmb_conf(&user_extended).expect("must keep user setting");
+    assert!(unpatched_user.contains("[default]"));
+    assert!(unpatched_user.contains("signing_required=no"));
+    assert!(!unpatched_user.contains("mc_on=no"));
+
+    // 5. Unknown competitor metric (None) must NOT satisfy wired_beats_optional_competitors (W17)
+    assert!(!wired_beats_optional_competitors(&[25], &[None]));
+    assert!(!wired_beats_optional_competitors(&[25], &[Some(35), None]));
+    assert!(wired_beats_optional_competitors(
+        &[25],
+        &[Some(35), Some(50)]
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn round6_windows_v2_multistring_backup_shapes_and_corrupted_state_recovery() {
+    use amnezia_route_sync::platform::windows::WindowsBackend;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_BINARY, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+        RegSetValueExW,
+    };
+
+    let reg_root = format!(
+        "Software\\AmneziaRouteSyncTest\\R6_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    struct RegCleanup(String);
+    impl Drop for RegCleanup {
+        fn drop(&mut self) {
+            let mut w: Vec<u16> = self.0.encode_utf16().collect();
+            w.push(0);
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr());
+            }
+        }
+    }
+    let _cleanup = RegCleanup(reg_root.clone());
+
+    let backend = WindowsBackend::with_test_root(reg_root.clone(), "5.1.1.10".to_string());
+
+    // PowerShell 5.1 ConvertTo-Json legacy MultiString shapes: empty `{}` and scalar `"one"` (W1)
+    for ms_val in [serde_json::json!({}), serde_json::json!("single-item")] {
+        let legacy_snap = serde_json::json!({
+            "version": 1,
+            "values": {
+                "ExceptSites": { "present": false },
+                "routeMode": { "present": true, "kind": "DWord", "value": 2 },
+                "sitesSplitTunnelingEnabled": { "present": true, "kind": "MultiString", "value": ms_val }
+            }
+        });
+        let pre_hash = backend.protected_servers_hash().unwrap();
+        backend
+            .restore_raw_settings(&legacy_snap, &pre_hash)
+            .unwrap();
+    }
+
+    // Undecodable corrupted Conf\ExceptSites in Registry must still recover cleanly from writing journal raw_backup (P1-07)
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let clean_initial = RoutingState {
+        sites: BTreeMap::from([("198.51.100.1/32".to_string(), Vec::new())]),
+        mode: Some(ROUTE_MODE_VPN_ALL_EXCEPT_SITES),
+        enabled: Some(true),
+    };
+    let pre_hash = backend.protected_servers_hash().unwrap();
+    backend
+        .write_and_verify_routing_state(&clean_initial, &pre_hash)
+        .unwrap();
+    let raw_backup = backend.snapshot_raw_settings().unwrap();
+
+    // Corrupt Conf\ExceptSites with undecodable garbage bytes
+    let mut conf_w: Vec<u16> = format!("{reg_root}\\Conf").encode_utf16().collect();
+    conf_w.push(0);
+    let mut ex_w: Vec<u16> = "ExceptSites".encode_utf16().collect();
+    ex_w.push(0);
+    let mut hk = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                conf_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hk,
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        let bad = b"CORRUPTED_QT_VARIANT";
+        assert_eq!(
+            RegSetValueExW(
+                hk,
+                ex_w.as_ptr(),
+                0,
+                REG_BINARY,
+                bad.as_ptr(),
+                bad.len() as u32
+            ),
+            0
+        );
+        RegCloseKey(hk);
+    }
+    assert!(backend.read_routing_state().is_err());
+
+    let journal = serde_json::json!({
+        "version": 1,
+        "phase": "writing",
+        "session": {
+            "gui_running": false,
+            "connected": false,
+            "auto_connect": false,
+            "server_index": 0
+        },
+        "raw_backup": raw_backup,
+        "previous_state": clean_initial,
+        "desired_state": clean_initial,
+        "previous_managed": [],
+        "desired_managed": [],
+        "protected_hash": pre_hash
+    });
+    fs::write(
+        state_dir.join(backend.journal_filename()),
+        json_bytes(&journal).unwrap(),
+    )
+    .unwrap();
+
+    let rec_opts = SyncOptions {
+        recover_only: true,
+        state_dir: Some(state_dir.clone()),
+        ..Default::default()
+    };
+    run_sync(&backend, &rec_opts).unwrap();
+    assert!(!state_dir.join(backend.journal_filename()).exists());
+    assert_eq!(backend.read_routing_state().unwrap(), clean_initial);
 }

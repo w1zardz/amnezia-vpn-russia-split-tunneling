@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::error::{AppError, Result};
-use crate::platform::common::wired_beats_competitors;
+use crate::platform::common::wired_beats_optional_competitors;
 use crate::platform::windows::{
     WindowsBackend, current_user_name_and_sid, decode_reg_sz_bytes, delete_scheduled_task,
     ensure_elevated, find_amnezia_exe, is_amnezia_gui_running_in_current_session,
@@ -34,6 +34,7 @@ use crate::platform::windows::{
     scheduled_task_exists, stop_scheduled_task, to_wide,
 };
 use crate::sync::{SyncOptions, run_sync};
+use crate::util::{atomic_write_private, json_bytes, strip_utf8_bom};
 
 pub(crate) const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -125,7 +126,7 @@ fn is_wireless_adapter(if_type: u32, desc: &str) -> bool {
 
 pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
     let mut buf_len: u32 = 32_768;
-    let mut buffer = vec![0u8; buf_len as usize];
+    let mut buffer_u64 = vec![0u64; (buf_len as usize).div_ceil(8)];
     let flags = GAA_FLAG_INCLUDE_GATEWAYS
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -137,7 +138,7 @@ pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
                 AF_INET as u32,
                 flags,
                 ptr::null(),
-                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                buffer_u64.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
                 &mut buf_len,
             )
         };
@@ -145,7 +146,7 @@ pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
         if rc != ERROR_BUFFER_OVERFLOW || attempt == 2 {
             break;
         }
-        buffer.resize(buf_len as usize, 0);
+        buffer_u64.resize((buf_len as usize).div_ceil(8), 0);
     }
     if last_rc == ERROR_NO_DATA {
         return Ok(BootNetworkState::default());
@@ -164,7 +165,7 @@ pub fn inspect_boot_network_state() -> Result<BootNetworkState> {
     let mut wifi_indices = Vec::new();
     let mut mobile_indices = Vec::new();
 
-    let mut cur = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    let mut cur = buffer_u64.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     while !cur.is_null() {
         let adapter = unsafe { &*cur };
         let friendly = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
@@ -330,9 +331,19 @@ pub fn run_fast_startup(
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::sync::PlatformBackend::default_state_dir(&backend));
 
+    if max_wait_seconds > 600 {
+        return Err(AppError::Update(
+            "--max-wait-seconds не должен превышать 600 с.".to_string(),
+        ));
+    }
     let started_at = Instant::now();
-    let deadline = started_at + Duration::from_secs(max_wait_seconds);
-    let wired_grace = started_at + Duration::from_secs(wired_grace_seconds.min(max_wait_seconds));
+    let bounded_wait = max_wait_seconds.min(600);
+    let deadline = started_at
+        .checked_add(Duration::from_secs(bounded_wait))
+        .unwrap_or(started_at);
+    let wired_grace = started_at
+        .checked_add(Duration::from_secs(wired_grace_seconds.min(bounded_wait)))
+        .unwrap_or(deadline);
 
     let mut net_state;
     loop {
@@ -363,11 +374,11 @@ pub fn run_fast_startup(
                 .iter()
                 .filter_map(|&idx| ipv4_default_total_metric(idx))
                 .collect();
-            let comp_metrics: Vec<u32> = competitors
+            let comp_metrics: Vec<Option<u32>> = competitors
                 .iter()
-                .filter_map(|&idx| ipv4_default_total_metric(idx))
+                .map(|&idx| ipv4_default_total_metric(idx))
                 .collect();
-            if wired_beats_competitors(&wired_metrics, &comp_metrics) {
+            if wired_beats_optional_competitors(&wired_metrics, &comp_metrics) {
                 break;
             }
             thread::sleep(Duration::from_millis(150));
@@ -375,14 +386,20 @@ pub fn run_fast_startup(
     }
 
     let deferred_path = state_dir.join("deferred-update.json");
-    if deferred_path.is_file() && !dry_run {
+    let journal_path = state_dir.join(crate::sync::PlatformBackend::journal_filename(&backend));
+    if (deferred_path.is_file() || journal_path.is_file()) && !dry_run {
         let apply_opts = SyncOptions {
             apply_deferred: true,
             state_dir: Some(state_dir.clone()),
             ..Default::default()
         };
         if let Err(err) = run_sync(&backend, &apply_opts) {
-            eprintln!("ПРЕДУПРЕЖДЕНИЕ: не удалось применить отложенный список при старте: {err}");
+            eprintln!(
+                "ПРЕДУПРЕЖДЕНИЕ: не удалось применить отложенный список или recovery при старте: {err}"
+            );
+        }
+        if is_amnezia_gui_running_in_current_session() {
+            return Ok(());
         }
     }
 
@@ -415,20 +432,37 @@ pub fn run_fast_startup(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn register_fast_startup_task_xml(
     user_name: &str,
     installed_exe: &Path,
     install_dir: &Path,
 ) -> Result<()> {
+    register_fast_startup_task_xml_with_opts(user_name, installed_exe, install_dir, None, true)
+}
+
+pub(crate) fn register_fast_startup_task_xml_with_opts(
+    user_name: &str,
+    installed_exe: &Path,
+    install_dir: &Path,
+    custom_state_dir: Option<&Path>,
+    enabled: bool,
+) -> Result<()> {
     let user_escaped = super::xml_escape(user_name);
     let exe_escaped = super::xml_escape(&installed_exe.to_string_lossy());
     let dir_escaped = super::xml_escape(&install_dir.to_string_lossy());
+    let enabled_str = if enabled { "true" } else { "false" };
+    let args_str = match custom_state_dir {
+        Some(sd) => format!("startup run --state-dir \"{}\"", sd.display()),
+        None => "startup run".to_string(),
+    };
+    let args_escaped = super::xml_escape(&args_str);
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
          <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
            <Triggers>\n\
              <LogonTrigger>\n\
-               <Enabled>true</Enabled>\n\
+               <Enabled>{enabled_str}</Enabled>\n\
                <UserId>{user_escaped}</UserId>\n\
              </LogonTrigger>\n\
            </Triggers>\n\
@@ -440,6 +474,7 @@ pub(crate) fn register_fast_startup_task_xml(
              </Principal>\n\
            </Principals>\n\
            <Settings>\n\
+             <Enabled>{enabled_str}</Enabled>\n\
              <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
              <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
              <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
@@ -450,7 +485,7 @@ pub(crate) fn register_fast_startup_task_xml(
            <Actions Context=\"Author\">\n\
              <Exec>\n\
                <Command>{exe_escaped}</Command>\n\
-               <Arguments>startup run</Arguments>\n\
+               <Arguments>{args_escaped}</Arguments>\n\
                <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
              </Exec>\n\
            </Actions>\n\
@@ -525,29 +560,25 @@ pub fn run_fast_startup_install(
 
     let conf_subkey_str = "Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf";
     let (apps_split_active, has_app_entries, _, _) = super::inspect_conf_flags(conf_subkey_str);
-    let conf_subkey = to_wide(conf_subkey_str);
-    let mut conf_key: HKEY = ptr::null_mut();
-    if unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            conf_subkey.as_ptr(),
-            0,
-            ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            ptr::null(),
-            &mut conf_key,
-            ptr::null_mut(),
-        )
-    } == ERROR_SUCCESS
-    {
-        let mut pairs = vec![("sitesSplitTunnelingEnabled", "true")];
-        if disable_app_split {
-            pairs.push(("appsSplitTunnelingEnabled", "false"));
-        }
-        for (k, v) in pairs {
-            let kw = to_wide(k);
-            let vw = to_wide(v);
+    if disable_app_split && !is_amnezia_gui_running_in_current_session() {
+        let conf_subkey = to_wide(conf_subkey_str);
+        let mut conf_key: HKEY = ptr::null_mut();
+        if unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                conf_subkey.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                ptr::null(),
+                &mut conf_key,
+                ptr::null_mut(),
+            )
+        } == ERROR_SUCCESS
+        {
+            let kw = to_wide("appsSplitTunnelingEnabled");
+            let vw = to_wide("false");
             let _ = unsafe {
                 RegSetValueExW(
                     conf_key,
@@ -558,20 +589,12 @@ pub fn run_fast_startup_install(
                     (vw.len() * 2) as u32,
                 )
             };
+            unsafe { RegCloseKey(conf_key) };
         }
-        let rm_w = to_wide("routeMode");
-        let rm_val: u32 = 2;
-        let _ = unsafe {
-            RegSetValueExW(
-                conf_key,
-                rm_w.as_ptr(),
-                0,
-                REG_DWORD,
-                (&rm_val as *const u32).cast::<u8>(),
-                4,
-            )
-        };
-        unsafe { RegCloseKey(conf_key) };
+    } else if disable_app_split {
+        eprintln!(
+            "ПРЕДУПРЕЖДЕНИЕ: AmneziaVPN сейчас запущена — закройте GUI перед сбросом appsSplitTunnelingEnabled, иначе QSettings перезапишет значение при выходе."
+        );
     }
     if !disable_app_split && apps_split_active {
         println!(
@@ -599,7 +622,45 @@ pub fn run_fast_startup_install(
     println!(
         "[4/5] Настройка мгновенного автозапуска \\{FAST_TASK_NAME} (0 сек задержки, Priority 4)..."
     );
+    let backend = WindowsBackend::new();
+    let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
+    let installed_exe = install_dir.join("amnezia-route-sync.exe");
+    let autostart_backup_path = install_dir.join("autostart-backup.json");
+
     let run_subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut prev_run_cmd: Option<String> = None;
+    let mut run_read_hk: HKEY = ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            run_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut run_read_hk,
+        )
+    } == ERROR_SUCCESS
+    {
+        if let Some((vt, raw)) = reg_read_raw_value(run_read_hk, "AmneziaVPN") {
+            if matches!(vt, REG_SZ | REG_EXPAND_SZ) {
+                let s = decode_reg_sz_bytes(&raw);
+                if !s.trim().is_empty() {
+                    prev_run_cmd = Some(s);
+                }
+            }
+        }
+        unsafe { RegCloseKey(run_read_hk) };
+    }
+    if !autostart_backup_path.is_file() {
+        let doc = serde_json::json!({
+            "version": 1,
+            "run_value": prev_run_cmd,
+        });
+        let _ = atomic_write_private(&autostart_backup_path, &json_bytes(&doc)?);
+    }
+
+    let (user_name, _) = current_user_name_and_sid()?;
+    register_fast_startup_task_xml(&user_name, &installed_exe, &install_dir)?;
+
     let mut run_hkey: HKEY = ptr::null_mut();
     if unsafe {
         RegOpenKeyExW(
@@ -616,13 +677,6 @@ pub fn run_fast_startup_install(
         unsafe { RegCloseKey(run_hkey) };
     }
     let _ = delete_scheduled_task("AmneziaVPN-DelayedAutostart");
-
-    let backend = WindowsBackend::new();
-    let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
-    let installed_exe = install_dir.join("amnezia-route-sync.exe");
-
-    let (user_name, _) = current_user_name_and_sid()?;
-    register_fast_startup_task_xml(&user_name, &installed_exe, &install_dir)?;
     let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
 
     println!("[5/5] Готово: быстрый старт сети и AmneziaVPN настроен.");
@@ -638,84 +692,106 @@ pub(crate) fn cleanup_fast_startup_task_and_restore_autostart() -> Result<()> {
         )));
     }
 
-    // Если в AmneziaVPN включён автозапуск/автоподключение, возвращаем штатную запись в HKCU\...\Run,
-    // которую `startup install` заменял на задачу AmneziaVPN-FastAutostart.
-    let conf_w = to_wide("Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf");
-    let mut conf_hk: HKEY = ptr::null_mut();
-    let mut should_restore_autostart = false;
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            conf_w.as_ptr(),
-            0,
-            KEY_READ,
-            &mut conf_hk,
-        )
-    } == ERROR_SUCCESS
-    {
-        let parse_bool = |name: &str| -> Option<bool> {
-            let (vt, raw) = reg_read_raw_value(conf_hk, name)?;
-            match vt {
-                REG_SZ | REG_EXPAND_SZ => {
-                    let s = decode_reg_sz_bytes(&raw);
-                    let t = s.trim();
-                    if t.eq_ignore_ascii_case("true") || t == "1" {
-                        Some(true)
-                    } else if t.eq_ignore_ascii_case("false") || t == "0" {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                }
-                REG_DWORD if raw.len() == 4 => {
-                    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0)
-                }
-                _ => None,
-            }
-        };
-        should_restore_autostart = match parse_bool("autoStart") {
-            Some(v) => v,
-            None => parse_bool("autoConnect").unwrap_or(false),
-        };
-        unsafe { RegCloseKey(conf_hk) };
-    }
+    let backend = WindowsBackend::new();
+    let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
+    let autostart_backup_path = install_dir.join("autostart-backup.json");
+    let saved_run_cmd: Option<Option<String>> = fs::read_to_string(&autostart_backup_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&s)).ok())
+        .map(|doc| {
+            doc.get("run_value")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
 
-    if should_restore_autostart {
-        if let Ok(exe) = find_amnezia_exe() {
-            let run_subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
-            let mut run_hk: HKEY = ptr::null_mut();
+    let restore_cmd: Option<String> = match saved_run_cmd {
+        Some(explicit) => explicit,
+        None => {
+            // Совместимость с задачами v2 без autostart-backup.json: проверяем Conf\autoStart.
+            let conf_w = to_wide("Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf");
+            let mut conf_hk: HKEY = ptr::null_mut();
+            let mut should_restore = false;
             if unsafe {
-                RegCreateKeyExW(
+                RegOpenKeyExW(
                     HKEY_CURRENT_USER,
-                    run_subkey.as_ptr(),
+                    conf_w.as_ptr(),
                     0,
-                    ptr::null(),
-                    0,
-                    KEY_READ | KEY_SET_VALUE,
-                    ptr::null(),
-                    &mut run_hk,
-                    ptr::null_mut(),
+                    KEY_READ,
+                    &mut conf_hk,
                 )
             } == ERROR_SUCCESS
             {
-                if reg_read_raw_value(run_hk, "AmneziaVPN").is_none() {
-                    let amn_w = to_wide("AmneziaVPN");
-                    let cmd_w = to_wide(&format!("\"{}\" --autostart", exe.display()));
-                    let _ = unsafe {
-                        RegSetValueExW(
-                            run_hk,
-                            amn_w.as_ptr(),
-                            0,
-                            REG_SZ,
-                            cmd_w.as_ptr().cast::<u8>(),
-                            (cmd_w.len() * 2) as u32,
-                        )
-                    };
-                }
-                unsafe { RegCloseKey(run_hk) };
+                let parse_bool = |name: &str| -> Option<bool> {
+                    let (vt, raw) = reg_read_raw_value(conf_hk, name)?;
+                    match vt {
+                        REG_SZ | REG_EXPAND_SZ => {
+                            let s = decode_reg_sz_bytes(&raw);
+                            let t = s.trim();
+                            if t.eq_ignore_ascii_case("true") || t == "1" {
+                                Some(true)
+                            } else if t.eq_ignore_ascii_case("false") || t == "0" {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        REG_DWORD if raw.len() == 4 => {
+                            Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0)
+                        }
+                        _ => None,
+                    }
+                };
+                should_restore = match parse_bool("autoStart") {
+                    Some(v) => v,
+                    None => parse_bool("autoConnect").unwrap_or(false),
+                };
+                unsafe { RegCloseKey(conf_hk) };
+            }
+            if should_restore {
+                find_amnezia_exe()
+                    .ok()
+                    .map(|exe| format!("\"{}\" --autostart", exe.display()))
+            } else {
+                None
             }
         }
+    };
+
+    if let Some(cmd_str) = restore_cmd {
+        let run_subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut run_hk: HKEY = ptr::null_mut();
+        if unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                run_subkey.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                ptr::null(),
+                &mut run_hk,
+                ptr::null_mut(),
+            )
+        } == ERROR_SUCCESS
+        {
+            if reg_read_raw_value(run_hk, "AmneziaVPN").is_none() {
+                let amn_w = to_wide("AmneziaVPN");
+                let cmd_w = to_wide(&cmd_str);
+                let _ = unsafe {
+                    RegSetValueExW(
+                        run_hk,
+                        amn_w.as_ptr(),
+                        0,
+                        REG_SZ,
+                        cmd_w.as_ptr().cast::<u8>(),
+                        (cmd_w.len() * 2) as u32,
+                    )
+                };
+            }
+            unsafe { RegCloseKey(run_hk) };
+        }
     }
+    let _ = crate::sync::remove_file_if_exists(&autostart_backup_path);
 
     Ok(())
 }

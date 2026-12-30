@@ -169,10 +169,14 @@ pub fn read_name(
                 "метка выходит за пределы пакета".to_string(),
             ));
         };
-        labels.push(String::from_utf8_lossy(slice).to_ascii_lowercase());
+        let raw_label = String::from_utf8_lossy(slice).to_ascii_lowercase();
+        labels.push(raw_label.replace('\\', "\\\\").replace('.', "\\."));
         offset += len;
-        let current_len: usize =
-            labels.iter().map(String::len).sum::<usize>() + labels.len().saturating_sub(1);
+        let current_len: usize = labels
+            .iter()
+            .map(|l| l.replace("\\.", ".").replace("\\\\", "\\").len())
+            .sum::<usize>()
+            + labels.len().saturating_sub(1);
         if current_len > 253 {
             return Err(DnsPacketError::Malformed(
                 "имя превышает максимальную длину RFC 1035 (253 байта)".to_string(),
@@ -198,15 +202,17 @@ pub fn parse_dns_response(
     let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
     let ancount = u16::from_be_bytes([payload[6], payload[7]]);
 
-    if ident != query_id || (flags & 0x8000) == 0 {
+    if ident != query_id || (flags & 0x8000) == 0 || (flags & 0x7800) != 0 {
         return Err(DnsPacketError::Mismatch("чужой пакет"));
     }
     if (flags & 0x0200) != 0 {
         return Err(DnsPacketError::Malformed("ответ обрезан (TC)".to_string()));
     }
 
-    if qdcount == 0 {
-        return Err(DnsPacketError::Mismatch("пустая секция вопроса"));
+    if qdcount != 1 {
+        return Err(DnsPacketError::Mismatch(
+            "пустая или некорректная секция вопроса",
+        ));
     }
     let wanted = name.trim_end_matches('.').to_ascii_lowercase();
     let mut offset = 12usize;
@@ -252,7 +258,12 @@ pub fn parse_dns_response(
             continue;
         }
         if rtype == TYPE_CNAME {
-            let (target, _) = read_name(payload, start)?;
+            let (target, end_off) = read_name(payload, start)?;
+            if end_off != offset {
+                return Err(DnsPacketError::Malformed(
+                    "некорректная длина CNAME RDATA".to_string(),
+                ));
+            }
             cnames.push((owner, target));
         } else if rtype == TYPE_A && rdlen == 4 {
             let ip = Ipv4Addr::new(
@@ -329,7 +340,7 @@ type DotStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 thread_local! {
     static DOH_AGENT: ureq::Agent = http_agent(4);
-    static DOT_POOL: RefCell<HashMap<String, DotStream>> = RefCell::new(HashMap::new());
+    static DOT_POOL: RefCell<HashMap<(String, String), DotStream>> = RefCell::new(HashMap::new());
 }
 
 fn open_dot_stream(server: &str, hostname: &str) -> std::result::Result<DotStream, DnsPacketError> {
@@ -360,14 +371,16 @@ pub fn dot_query(
     frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     frame.extend_from_slice(&payload);
 
+    let pool_key = (server.to_string(), server_hostname.to_string());
     DOT_POOL.with(|pool| {
         let mut map = pool.borrow_mut();
-        if !map.contains_key(server) {
+        if !map.contains_key(&pool_key) {
             let stream = open_dot_stream(server, server_hostname)?;
-            map.insert(server.to_string(), stream);
+            map.insert(pool_key.clone(), stream);
         }
         let result = (|| -> std::result::Result<(u16, Vec<String>), DnsPacketError> {
-            let stream = map.get_mut(server).unwrap();
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            let stream = map.get_mut(&pool_key).unwrap();
             let _ = stream.get_ref().set_read_timeout(Some(TIMEOUT));
             let _ = stream.get_ref().set_write_timeout(Some(TIMEOUT));
             stream
@@ -376,6 +389,17 @@ pub fn dot_query(
                 .map_err(|e| DnsPacketError::Transient(format!("{server}: {e}")))?;
 
             loop {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(DnsPacketError::Transient(format!(
+                        "{server}: истёк таймаут DoT"
+                    )));
+                };
+                if rem.is_zero() {
+                    return Err(DnsPacketError::Transient(format!(
+                        "{server}: истёк таймаут DoT"
+                    )));
+                }
+                let _ = stream.get_ref().set_read_timeout(Some(rem));
                 let mut hdr = [0u8; 2];
                 stream
                     .read_exact(&mut hdr)
@@ -399,7 +423,7 @@ pub fn dot_query(
         })();
 
         if result.is_err() {
-            map.remove(server);
+            map.remove(&pool_key);
         }
         result
     })
@@ -461,18 +485,54 @@ pub fn doh_query(
                 "{host}: нет Status в ответе"
             )));
         };
-        let mut addresses = Vec::new();
+        if doc.get("TC").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(DnsPacketError::Malformed(format!(
+                "{host}: ответ DoH обрезан (TC)"
+            )));
+        }
+        let wanted = name.trim_end_matches('.').to_ascii_lowercase();
+        let mut cnames: Vec<(String, String)> = Vec::new();
+        let mut a_records: Vec<(String, Ipv4Addr)> = Vec::new();
         if let Some(arr) = doc.get("Answer").and_then(|v| v.as_array()) {
             for rec in arr {
-                if rec.get("type").and_then(|v| v.as_u64()) == Some(TYPE_A as u64) {
+                let owner = rec
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+                    .unwrap_or_else(|| wanted.clone());
+                let rtype = rec.get("type").and_then(|v| v.as_u64());
+                if rtype == Some(TYPE_CNAME as u64) {
+                    if let Some(data_str) = rec.get("data").and_then(|v| v.as_str()) {
+                        cnames.push((owner, data_str.trim_end_matches('.').to_ascii_lowercase()));
+                    }
+                } else if rtype == Some(TYPE_A as u64) {
                     if let Some(data_str) = rec.get("data").and_then(|v| v.as_str()) {
                         if let Ok(ip) = data_str.parse::<Ipv4Addr>() {
-                            addresses.push(ip.to_string());
+                            a_records.push((owner, ip));
                         }
                     }
                 }
             }
         }
+        let mut chain: HashSet<String> = HashSet::new();
+        chain.insert(wanted);
+        loop {
+            let mut expanded = false;
+            for (owner, target) in &cnames {
+                if chain.contains(owner) && !chain.contains(target) {
+                    chain.insert(target.clone());
+                    expanded = true;
+                }
+            }
+            if !expanded {
+                break;
+            }
+        }
+        let addresses: Vec<String> = a_records
+            .into_iter()
+            .filter(|(owner, _)| chain.contains(owner))
+            .map(|(_, ip)| ip.to_string())
+            .collect();
         Ok((status, addresses))
     })
 }

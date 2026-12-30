@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
 use crate::qt::{
-    decode_linux_ini_variant, encode_linux_ini_variant, patch_qt_ini_section, read_qt_ini_value,
+    decode_linux_ini_variant, encode_linux_ini_variant, parse_qt_ini_section_header,
+    patch_qt_ini_section, read_qt_ini_value,
 };
 use crate::sync::{ROUTE_MODE_VPN_ALL_EXCEPT_SITES, RoutingState};
 
@@ -68,45 +69,66 @@ pub fn patch_nsmb_conf(existing: Option<&str>) -> SmbPatchOutcome {
     }
 }
 
-/// Возвращает `None`, если после снятия наших строк файл оказался пустым (или только с пустым `[default]`),
-/// и его нужно удалить; иначе `Some(новый_текст)`.
+/// Возвращает `None`, если после снятия наших строк файл оказался пустым (и секция `[default]` была создана нами),
+/// иначе `Some(новый_текст)`, сохраняя любые пользовательские директивы под `[default]`.
 pub fn unpatch_nsmb_conf(existing: &str) -> Option<String> {
     if !existing.contains(SMB_MARK) {
         return Some(existing.to_string());
     }
     let section_mark = format!("{SMB_MARK} (section)");
-    let mut out_lines = Vec::new();
-    let mut header = false;
-    let mut skip = false;
+    let raw_lines: Vec<&str> = existing.lines().collect();
+    let mut step1: Vec<(&str, bool)> = Vec::with_capacity(raw_lines.len());
+    let mut next_is_our_default = false;
+    let mut skip_mc = false;
 
-    for line in existing.lines() {
+    for &line in &raw_lines {
         if line == section_mark {
-            header = true;
+            next_is_our_default = true;
             continue;
         }
-        if header && line.trim().eq_ignore_ascii_case("[default]") {
-            header = false;
+        if next_is_our_default && line.trim().eq_ignore_ascii_case("[default]") {
+            step1.push((line, true));
+            next_is_our_default = false;
             continue;
         }
         if line == SMB_MARK {
-            header = false;
-            skip = true;
+            next_is_our_default = false;
+            skip_mc = true;
             continue;
         }
-        if skip && line.trim() == "mc_on=no" {
-            skip = false;
+        if skip_mc && line.trim() == "mc_on=no" {
+            skip_mc = false;
             continue;
         }
-        header = false;
-        skip = false;
+        next_is_our_default = false;
+        skip_mc = false;
+        step1.push((line, false));
+    }
+
+    // Снимаем созданный нами заголовок `[default]` только если под ним до следующей секции не осталось других директив.
+    let mut out_lines: Vec<&str> = Vec::with_capacity(step1.len());
+    for idx in 0..step1.len() {
+        let (line, created_by_us) = step1[idx];
+        if created_by_us {
+            let mut has_child_entries = false;
+            for &(later, _) in &step1[idx + 1..] {
+                let t = later.trim();
+                if t.starts_with('[') && t.ends_with(']') {
+                    break;
+                }
+                if !t.is_empty() && !t.starts_with('#') && !t.starts_with(';') {
+                    has_child_entries = true;
+                    break;
+                }
+            }
+            if !has_child_entries {
+                continue;
+            }
+        }
         out_lines.push(line);
     }
 
-    let has_meaningful = out_lines.iter().any(|l| {
-        let t = l.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("[default]")
-    });
-    if !has_meaningful {
+    if out_lines.iter().all(|l| l.trim().is_empty()) {
         None
     } else {
         let mut joined = out_lines.join("\n");
@@ -282,6 +304,27 @@ pub fn apply_linux_conf_routing_state(ini_text: &str, desired: &RoutingState) ->
     Ok(patched)
 }
 
+pub fn restore_linux_conf_routing_state(ini_text: &str, previous: &RoutingState) -> Result<String> {
+    let encoded_sites = if previous.sites.is_empty() {
+        None
+    } else {
+        Some(encode_linux_ini_variant(&previous.sites)?)
+    };
+    let mode_str = previous.mode.map(|m| m.to_string());
+    let enabled_opt = previous.enabled.map(|b| if b { "true" } else { "false" });
+
+    let patched = patch_qt_ini_section(
+        ini_text,
+        "Conf",
+        &[
+            ("ExceptSites", encoded_sites.as_deref()),
+            ("routeMode", mode_str.as_deref()),
+            ("sitesSplitTunnelingEnabled", enabled_opt),
+        ],
+    );
+    Ok(patched)
+}
+
 pub fn hash_linux_conf_servers_section(ini_text: &str) -> String {
     let ini_text = crate::util::strip_utf8_bom(ini_text);
     let mut hasher = Sha256::new();
@@ -291,9 +334,8 @@ pub fn hash_linux_conf_servers_section(ini_text: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = &trimmed[1..trimmed.len() - 1].trim();
-            in_servers = *sec == "Servers" || sec.starts_with("Servers/");
+        if let Some(sec) = parse_qt_ini_section_header(trimmed) {
+            in_servers = sec == "Servers" || sec.starts_with("Servers/");
         }
         if in_servers {
             hasher.update(trimmed.as_bytes());
@@ -408,21 +450,41 @@ pub fn wired_beats_competitors(
         .all(|&comp| wired_best < comp)
 }
 
+pub fn wired_beats_optional_competitors(
+    wired_total_metrics: &[u32],
+    competitor_total_metrics: &[Option<u32>],
+) -> bool {
+    let Some(&wired_best) = wired_total_metrics.iter().min() else {
+        return false;
+    };
+    competitor_total_metrics
+        .iter()
+        .all(|comp_opt| comp_opt.is_some_and(|comp| wired_best < comp))
+}
+
+fn path_has_claude_code_components(path: &std::path::Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| w[0] == "@anthropic-ai" && w[1] == "claude-code")
+}
+
 /// Проверяет аргумент запуска Node.js на принадлежность к `@anthropic-ai/claude-code`
-/// (включая глобальные симлинки npm/Homebrew вроде `/opt/homebrew/bin/claude` и относительные пути).
+/// (включая переименованные глобальные симлинки npm/Homebrew и относительные пути).
 pub fn is_claude_cli_entrypoint(arg: &str, base_dir: Option<&std::path::Path>) -> bool {
     if arg.is_empty() || arg.starts_with('-') {
         return false;
     }
     let p = std::path::Path::new(arg);
-    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if fname != "cli.js" && fname != "claude" {
-        return false;
-    }
-    if arg.contains("@anthropic-ai/claude-code") {
-        return true;
+    if path_has_claude_code_components(p) {
+        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            if fname == "cli.js" || fname == "claude" {
+                return true;
+            }
+        }
     }
     let candidate = if p.is_absolute() {
         p.to_path_buf()
@@ -434,18 +496,23 @@ pub fn is_claude_cli_entrypoint(arg: &str, base_dir: Option<&std::path::Path>) -
     let Ok(resolved) = candidate.canonicalize() else {
         return false;
     };
-    if resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .contains("@anthropic-ai/claude-code")
-    {
+    let Some(resolved_name) = resolved.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if resolved_name != "cli.js" && resolved_name != "claude" {
+        return false;
+    }
+    if path_has_claude_code_components(&resolved) {
         return true;
     }
     if let Some(parent) = resolved.parent() {
-        if let Ok(pkg_raw) = std::fs::read_to_string(parent.join("package.json")) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
-                if val.get("name").and_then(|v| v.as_str()) == Some("@anthropic-ai/claude-code") {
-                    return true;
+        for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+            if let Ok(pkg_raw) = std::fs::read_to_string(dir.join("package.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
+                    if val.get("name").and_then(|v| v.as_str()) == Some("@anthropic-ai/claude-code")
+                    {
+                        return true;
+                    }
                 }
             }
         }

@@ -1115,8 +1115,20 @@ fn log_analyzer_timings_attempts_and_plan_comparison() {
         .status,
         "excess_routes"
     );
-    let cmp_match = compare_state(
+    let cmp_with_invalid = compare_state(
         &rep2,
+        &serde_json::json!({"entry_count": 2, "updated_at": "2026-01-01T00:30:00Z", "manual_entries_preserved": 0}),
+    );
+    assert_eq!(cmp_with_invalid.status, "incomplete_or_different_routes");
+
+    let clean_lines = [
+        "[2026-01-01 01:00:00.000Z] Trying to connect to VPN",
+        "[2026-01-01 01:00:01.000Z] Adding exclusion route for 5.255.0.0/16",
+        "[2026-01-01 01:00:02.000Z] Adding exclusion route for 77.88.0.0/18",
+    ];
+    let rep_clean = analyze_lines(clean_lines.iter().copied(), None);
+    let cmp_match = compare_state(
+        &rep_clean,
         &serde_json::json!({"entry_count": 2, "updated_at": "2026-01-01T00:30:00Z", "manual_entries_preserved": 0}),
     );
     assert_eq!(cmp_match.status, "counts_match");
@@ -1379,4 +1391,111 @@ fn privacy_scanner_catches_synthetic_leaks() {
     )
     .unwrap();
     assert!(catalog::load_asn_expand(&bad_expand).is_err());
+}
+
+#[test]
+fn round6_external_build_budget_svoygame_core_dns_wire_and_log_audit() {
+    use amnezia_route_sync::audit::{analyze_lines, compare_state};
+    use amnezia_route_sync::build::BuildOptions;
+
+    // 1. Committed external-mode dry-run build succeeds and respects MAX_FULL_ENTRIES <= 3900 after DNS expansion (B1, B2)
+    let ext_manifest = run_build(&BuildOptions {
+        root: repo_root().to_path_buf(),
+        output_dir: None,
+        personal: None,
+        with_external: true,
+        no_ips: false,
+        domain_ips: None,
+        built_date: Some("2026-12-30".to_string()),
+        dry_run: true,
+    })
+    .unwrap();
+    assert!(
+        ext_manifest.entries <= 3_900,
+        "external build entries {} exceeded 3900",
+        ext_manifest.entries
+    );
+    assert!(ext_manifest.external_domains > 0 || ext_manifest.external_roots > 0);
+
+    // 2. Explicit missing --domain-ips path must error instead of silently downgrading (B3)
+    let missing_ips = repo_root().join("data").join("nonexistent-domain-ips.json");
+    assert!(
+        run_build(&BuildOptions {
+            root: repo_root().to_path_buf(),
+            output_dir: None,
+            personal: None,
+            with_external: false,
+            no_ips: false,
+            domain_ips: Some(missing_ips),
+            built_date: Some("2026-12-30".to_string()),
+            dry_run: true,
+        })
+        .is_err()
+    );
+
+    // 3. Public «Своя жизнь» CDN & Launcher hosts are in core gaming catalog (covered in both Full and --lite)
+    let services = catalog::load_catalog(&RepoPaths::from_root(repo_root()).services_dir).unwrap();
+    let core_domains = catalog::catalog_domains(&services, &["core"]);
+    assert!(core_domains.contains(&"cdn-vk.svoygame.com".to_string()));
+    assert!(core_domains.contains(&"pc.svoygame.com".to_string()));
+    assert!(core_domains.contains(&"cdn.svoygame.com".to_string()));
+    assert!(core_domains.contains(&"svoygame.com".to_string()));
+
+    // 4. Numeric-TLD invalid hostnames rejected consistently (D10)
+    assert!(!catalog::is_strict_ascii_hostname("999.999.999.999"));
+    assert!(!catalog::is_strict_ascii_hostname("1.2.3.999"));
+    assert!(catalog::normalize_hostname("999.999.999.999", "test").is_err());
+
+    // 5. DNS wire parser rejects trailing garbage in CNAME RDATA (D1), embedded-dot spoofing (D2), and QDCOUNT != 1 (D3)
+    let q = &build_query("www.example.ru", 0x5555).unwrap()[12..];
+    let mut bad_cname = Vec::new();
+    for h in [0x5555u16, 0x8180, 1, 1, 0, 0] {
+        bad_cname.extend_from_slice(&h.to_be_bytes());
+    }
+    bad_cname.extend_from_slice(q);
+    bad_cname.extend_from_slice(b"\xc0\x0c");
+    bad_cname.extend_from_slice(&5u16.to_be_bytes());
+    bad_cname.extend_from_slice(&1u16.to_be_bytes());
+    bad_cname.extend_from_slice(&60u32.to_be_bytes());
+    let cname_target = b"\x03cdn\x07example\x02ru\x00EXTRA";
+    bad_cname.extend_from_slice(&(cname_target.len() as u16).to_be_bytes());
+    bad_cname.extend_from_slice(cname_target);
+    assert!(matches!(
+        parse_dns_response(&bad_cname, 0x5555, "www.example.ru"),
+        Err(DnsPacketError::Malformed(_))
+    ));
+
+    // Embedded dot inside a single label ("\x0bexample.com\x00") must NOT match two-label "example.com"
+    let q_dot = &build_query("example.com", 0x5556).unwrap()[12..];
+    let mut spoof_pkt = Vec::new();
+    for h in [0x5556u16, 0x8180, 1, 1, 0, 0] {
+        spoof_pkt.extend_from_slice(&h.to_be_bytes());
+    }
+    spoof_pkt.extend_from_slice(q_dot);
+    spoof_pkt.extend_from_slice(b"\x0bexample.com\x00");
+    spoof_pkt.extend_from_slice(&1u16.to_be_bytes());
+    spoof_pkt.extend_from_slice(&1u16.to_be_bytes());
+    spoof_pkt.extend_from_slice(&60u32.to_be_bytes());
+    spoof_pkt.extend_from_slice(&4u16.to_be_bytes());
+    spoof_pkt.extend_from_slice(&[95, 213, 1, 9]);
+    let (_, spoof_addrs) = parse_dns_response(&spoof_pkt, 0x5556, "example.com").unwrap();
+    assert!(spoof_addrs.is_empty());
+
+    // 6. Log analyzer catches malformed IPv6 CIDRs (A2) and does NOT count invalid routes toward counts_match (A3)
+    let log_lines = [
+        "[2026-12-30 10:00:00.000Z] Trying to connect to VPN",
+        "[2026-12-30 10:00:01.000Z] Adding exclusion route for 77.88.0.0/18",
+        "[2026-12-30 10:00:01.100Z] Adding exclusion route for 2001:db8::/999",
+        "[2026-12-30 10:00:02.000Z] Parse command: connected",
+    ];
+    let rep = analyze_lines(log_lines, None);
+    assert_eq!(rep.unique_routes, 1);
+    assert_eq!(rep.invalid_route_additions, 1);
+    let st = serde_json::json!({
+        "entry_count": 2,
+        "manual_entries_preserved": 0,
+        "updated_at": "2026-12-30T09:00:00Z"
+    });
+    let cmp = compare_state(&rep, &st);
+    assert_ne!(cmp.status, "counts_match");
 }

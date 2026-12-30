@@ -18,7 +18,7 @@ use crate::catalog::{
 };
 use crate::dns::{WORKERS, resolve_many};
 use crate::error::{AppError, Result};
-use crate::ipv4::{Ipv4Cidr, MAX_PREFIXLEN, MIN_PREFIXLEN, collapse_cidrs, is_global_ipv4};
+use crate::ipv4::{Ipv4Cidr, MAX_PREFIXLEN, MIN_PREFIXLEN, is_global_ipv4};
 use crate::util::{atomic_write, http_get, json_bytes, strip_utf8_bom};
 
 pub const CYMRU_HOST: &str = "whois.cymru.com";
@@ -721,27 +721,28 @@ pub fn enforce_route_budget(
         }
     }
 
-    let covered = collapse_cidrs(base_nets);
-    let coverage_index: Vec<(u32, u32)> = covered.iter().map(|n| (n.start(), n.end())).collect();
-
-    let is_covered = |net: Ipv4Cidr| -> bool {
-        let (lo, hi) = (net.start(), net.end());
-        coverage_index
-            .iter()
-            .any(|&(start, end)| start <= lo && hi <= end)
-    };
+    let mut covered = crate::ipv4::collapse_cidrs_bounded(base_nets, MIN_PREFIXLEN);
+    if covered.len() > max_routes {
+        return Err(AppError::Refresh(format!(
+            "обязательные базовые и ASN-маршруты ({}) уже превышают бюджет {max_routes}",
+            covered.len()
+        )));
+    }
 
     let mut trimmed = 0usize;
-    let mut current_routes = covered.len();
     for (key, meta) in other_items {
         let net = Ipv4Cidr::parse_strict(key)?;
-        if is_covered(net) {
+        let (lo, hi) = (net.start(), net.end());
+        if covered.iter().any(|n| n.start() <= lo && hi <= n.end()) {
             kept.insert(key.clone(), meta.clone());
             continue;
         }
-        if current_routes < max_routes {
+        let mut next = covered.clone();
+        next.push(net);
+        let next_collapsed = crate::ipv4::collapse_cidrs_bounded(next, MIN_PREFIXLEN);
+        if next_collapsed.len() <= max_routes {
             kept.insert(key.clone(), meta.clone());
-            current_routes += 1;
+            covered = next_collapsed;
         } else {
             trimmed += 1;
         }
@@ -866,6 +867,7 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
     let table_url = catalog::asn_table_url(&paths.sources_file)?;
     let table = catalog::load_asn_table(&table_url, options.asn_table.as_deref())?;
 
+    let mut new_asns_added = 0usize;
     if has_public_expand && !options.no_competitors {
         let new_asns = discover_competitor_asns(
             &expand,
@@ -875,15 +877,8 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
             announced_prefixes,
         );
         if !new_asns.is_empty() {
-            let count = new_asns.len();
+            new_asns_added = new_asns.len();
             expand.extend(new_asns);
-            if !options.dry_run {
-                catalog::save_asn_expand(&expand, &paths.asn_expand_file)?;
-                println!(
-                    "обновлён {}: добавлено {count} новых сервисных ASN",
-                    paths.asn_expand_file.display()
-                );
-            }
         }
     }
 
@@ -949,6 +944,10 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
                 source: if is_ext { "external" } else { "dns" }.to_string(),
                 sources: Vec::new(),
             });
+            if !is_ext && entry.source == "external" {
+                entry.source = "dns".to_string();
+                entry.sources.clear();
+            }
             if let Some(ext_meta) = external_domains.get(domain) {
                 if entry.source == "external" {
                     let mut merged: BTreeSet<String> = entry.sources.iter().cloned().collect();
@@ -1097,6 +1096,7 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
     }
 
     // Аддитивное сохранение вчерашних /32 из DNS ротации
+    let active_service_ids: HashSet<&str> = services.iter().map(|s| s.id.as_str()).collect();
     let mut retained_dns = 0usize;
     for (prev_prefix, meta) in &previous_prefixes {
         if prefixes.contains_key(prev_prefix) || meta.source != "dns" {
@@ -1114,6 +1114,13 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
             && reviewed_ru_prefix(prev_prefix, asn, &table)
         {
             let mut copy = meta.clone();
+            if !copy.services.is_empty() {
+                copy.services
+                    .retain(|id| active_service_ids.contains(id.as_str()));
+                if copy.services.is_empty() {
+                    continue;
+                }
+            }
             copy.cc = "RU".to_string();
             prefixes.insert(prev_prefix.clone(), copy);
             retained_dns += 1;
@@ -1227,6 +1234,13 @@ pub fn run_refresh_prefixes(options: &RefreshOptions) -> Result<()> {
         prefixes: sorted_prefixes,
     };
 
+    if new_asns_added > 0 {
+        catalog::save_asn_expand(&expand, &paths.asn_expand_file)?;
+        println!(
+            "обновлён {}: добавлено {new_asns_added} новых сервисных ASN",
+            paths.asn_expand_file.display()
+        );
+    }
     atomic_write(&output, &json_bytes(&doc)?)?;
     println!("записан {}", output.display());
     Ok(())

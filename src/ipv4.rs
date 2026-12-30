@@ -354,7 +354,7 @@ pub fn collapse_cidrs_bounded(
 }
 
 pub fn collapse_checked(networks: impl IntoIterator<Item = Ipv4Cidr>) -> Result<Vec<Ipv4Cidr>> {
-    let collapsed = collapse_cidrs(networks);
+    let collapsed = collapse_cidrs_bounded(networks, MIN_PREFIXLEN);
     let total: u64 = collapsed.iter().map(|n| n.num_addresses()).sum();
     if total > MAX_ADDRESSES {
         return Err(AppError::Catalog(format!(

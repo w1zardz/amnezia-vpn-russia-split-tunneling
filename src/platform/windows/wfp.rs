@@ -695,6 +695,21 @@ pub fn run_guard_remove() -> Result<()> {
 pub fn run_guard_status() -> Result<()> {
     let engine = WfpEngine::open(false)?;
     let filters = enumerate_own_filters(engine.handle)?;
+    let prog_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
+    let installed_cfg_path = Path::new(&prog_files)
+        .join("AmneziaAppVpnGuard")
+        .join("config.json");
+    if filters.is_empty() && installed_cfg_path.is_file() {
+        if let Ok(cfg) = read_guard_config(&installed_cfg_path) {
+            if !cfg.programs.is_empty() {
+                return Err(AppError::Guard(
+                    "App guard filters missing while config.json has protected programs"
+                        .to_string(),
+                ));
+            }
+        }
+    }
     let mut persistent = 0usize;
     let mut disabled = 0usize;
     for id in &filters {
@@ -750,7 +765,10 @@ pub fn run_guard_apply(config_path: &Path, continuous: bool) -> Result<()> {
             let luid = find_vpn_luid(&cfg.adapter)?;
             if luid != last_luid {
                 if let Err(err) = apply_guard_policy(engine.handle, &cfg.programs, luid) {
-                    eprintln!("{err}; existing persistent filters retained");
+                    let cur_cnt = enumerate_own_filters(engine.handle)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    eprintln!("{err}; active persistent filters in WFP: {cur_cnt}");
                     return Err(err);
                 }
                 last_luid = luid;
@@ -965,8 +983,14 @@ pub fn run_guard_probe(adapter: &str) -> Result<()> {
         }
     }
 
-    let future_dir =
-        PathBuf::from(&dir_str).join(format!("future-version-probe-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let future_dir = PathBuf::from(&dir_str).join(format!(
+        "future-version-probe-{}-{nonce}",
+        std::process::id()
+    ));
     let future_exe = future_dir.join("renamed-client.exe");
     let _probe_cleanup = ProbeDirCleanup {
         exe: future_exe.clone(),

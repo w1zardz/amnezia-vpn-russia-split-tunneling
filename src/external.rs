@@ -1302,12 +1302,27 @@ pub fn run_import_external(options: &ImportExternalOptions) -> Result<()> {
             .then_with(|| net_a.network.cmp(&net_b.network))
     });
 
-    let dropped_by_limit = ordered_candidates.len().saturating_sub(options.limit);
+    let mut deduped_candidates: Vec<(Ipv4Cidr, String, PrefixMeta)> =
+        Vec::with_capacity(ordered_candidates.len());
+    let mut accepted_bounds: Vec<Ipv4Cidr> = Vec::new();
+    for (net, k, v) in ordered_candidates {
+        if accepted_bounds.iter().any(|&b| net.subnet_of(b)) {
+            *rejected
+                .entry("уже покрыто более широким внешним префиксом".to_string())
+                .or_insert(0) += 1;
+            continue;
+        }
+        accepted_bounds.push(net);
+        deduped_candidates.push((net, k, v));
+    }
+
+    let dropped_by_limit = deduped_candidates.len().saturating_sub(options.limit);
     let mut kept_vec: Vec<(Ipv4Cidr, String, PrefixMeta)> =
-        ordered_candidates.into_iter().take(options.limit).collect();
+        deduped_candidates.into_iter().take(options.limit).collect();
     kept_vec.sort_by_key(|(net, _, _)| *net);
 
-    let total_addrs: u64 = kept_vec.iter().map(|(n, _, _)| n.num_addresses()).sum();
+    let collapsed_kept = crate::ipv4::collapse_cidrs(kept_vec.iter().map(|(n, _, _)| *n));
+    let total_addrs: u64 = collapsed_kept.iter().map(|n| n.num_addresses()).sum();
     let total_rejected: usize = rejected.values().sum();
     let mut kept = IndexMap::with_capacity(kept_vec.len());
     for (_, k, v) in kept_vec {

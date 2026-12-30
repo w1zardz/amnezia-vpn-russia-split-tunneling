@@ -19,7 +19,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
     ERROR_NO_MORE_ITEMS, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS,
     FALSE, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -57,8 +57,8 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
     SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
-    SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOPPED, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexExW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, MUTEX_MODIFY_STATE,
@@ -376,8 +376,7 @@ fn query_service_state(service_name: &str) -> Option<(u32, u32)> {
 }
 
 pub fn is_service_running(service_name: &str) -> bool {
-    query_service_state(service_name)
-        .is_some_and(|(st, _)| st == SERVICE_RUNNING || st == SERVICE_START_PENDING)
+    query_service_state(service_name).is_some_and(|(st, _)| st == SERVICE_RUNNING)
 }
 
 fn start_windows_service(service_name: &str, timeout: Duration) -> Result<()> {
@@ -453,12 +452,23 @@ fn stop_windows_service_hard(service_name: &str, timeout: Duration) -> Result<()
         }
     }
 
-    if let Some((_, pid)) = query_service_state(service_name) {
-        if pid > 0 {
-            let proc_h = unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pid) };
-            if !proc_h.is_null() {
-                let _ = unsafe { TerminateProcess(proc_h, 1) };
-                unsafe { CloseHandle(proc_h) };
+    if let Some((state, pid)) = query_service_state(service_name) {
+        if state != SERVICE_STOPPED && pid > 0 {
+            let (exe_opt, _) = query_process_details(pid);
+            let is_amnezia_svc = exe_opt
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    let low = n.to_ascii_lowercase();
+                    low.contains("amnezia") || low.contains("wireguard")
+                });
+            if is_amnezia_svc {
+                let proc_h = unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pid) };
+                if !proc_h.is_null() {
+                    let _ = unsafe { TerminateProcess(proc_h, 1) };
+                    unsafe { CloseHandle(proc_h) };
+                }
             }
         }
     }
@@ -510,7 +520,7 @@ fn query_amnezia_pipe_blocking(json_line: &str, timeout_ms: u32) -> Option<serde
             ptr::null_mut(),
         )
     };
-    if w_ok == 0 {
+    if w_ok == 0 || written != req.len() as u32 {
         unsafe { CloseHandle(handle) };
         return None;
     }
@@ -676,12 +686,12 @@ fn query_process_command_line(pid: u32) -> Option<String> {
         unsafe { CloseHandle(h) };
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf_u64 = vec![0u64; (needed as usize).div_ceil(8)];
     let status = unsafe {
         nt_query(
             h,
             PROCESS_COMMAND_LINE_INFORMATION,
-            buf.as_mut_ptr().cast(),
+            buf_u64.as_mut_ptr().cast(),
             needed,
             &mut needed,
         )
@@ -690,7 +700,7 @@ fn query_process_command_line(pid: u32) -> Option<String> {
     if status != 0 || needed < std::mem::size_of::<UnicodeString>() as u32 {
         return None;
     }
-    let ustr = unsafe { &*(buf.as_ptr().cast::<UnicodeString>()) };
+    let ustr = unsafe { &*(buf_u64.as_ptr().cast::<UnicodeString>()) };
     if ustr.buffer.is_null() || ustr.length == 0 {
         return Some(String::new());
     }
@@ -987,7 +997,7 @@ fn decode_reg_sz_bytes(bytes: &[u8]) -> String {
     from_wide(&units)
 }
 
-fn reg_read_raw_value(hkey: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+pub(crate) fn reg_read_raw_value_checked(hkey: HKEY, name: &str) -> Result<Option<(u32, Vec<u8>)>> {
     let name_w = to_wide(name);
     let mut val_type = 0u32;
     let mut size = 0u32;
@@ -1001,29 +1011,50 @@ fn reg_read_raw_value(hkey: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
             &mut size,
         )
     };
-    if rc1 != ERROR_SUCCESS {
-        return None;
+    if rc1 == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
-    let mut buf = vec![0u8; size as usize];
-    let rc2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_w.as_ptr(),
-            ptr::null_mut(),
-            &mut val_type,
-            if buf.is_empty() {
-                ptr::null_mut()
-            } else {
-                buf.as_mut_ptr()
-            },
-            &mut size,
-        )
-    };
-    if rc2 != ERROR_SUCCESS {
-        return None;
+    if rc1 != ERROR_SUCCESS && rc1 != ERROR_MORE_DATA {
+        return Err(AppError::Update(format!(
+            "ошибка чтения значения реестра {name}: код {rc1}"
+        )));
     }
-    buf.truncate(size as usize);
-    Some((val_type, buf))
+    for _ in 0..4 {
+        let alloc_len = (size as usize).max(1);
+        let mut buf = vec![0u8; alloc_len];
+        let mut actual_size = alloc_len as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr(),
+                &mut actual_size,
+            )
+        };
+        if rc2 == ERROR_SUCCESS {
+            buf.truncate(actual_size as usize);
+            return Ok(Some((val_type, buf)));
+        }
+        if rc2 == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc2 == ERROR_MORE_DATA {
+            size = actual_size.max(size.saturating_mul(2));
+            continue;
+        }
+        return Err(AppError::Update(format!(
+            "ошибка чтения данных реестра {name}: код {rc2}"
+        )));
+    }
+    Err(AppError::Update(format!(
+        "значение реестра {name} конкурентно меняет размер (ERROR_MORE_DATA)"
+    )))
+}
+
+fn reg_read_raw_value(hkey: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
+    reg_read_raw_value_checked(hkey, name).ok().flatten()
 }
 
 fn hash_registry_tree(root: HKEY, subkey: &str, hasher: &mut Sha256) {
@@ -1479,16 +1510,29 @@ fn decode_reg_backup_entry(name: &str, entry: &RawRegEntry) -> Result<(u32, Vec<
             Ok((vt, bytes))
         }
         "multistring" => {
-            let arr = val
-                .as_array()
-                .ok_or_else(|| AppError::Update(format!("ожидался массив MultiString ({name})")))?;
             let mut units: Vec<u16> = Vec::new();
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    AppError::Update(format!("элемент MultiString не строка ({name})"))
-                })?;
-                units.extend(s.encode_utf16());
-                units.push(0);
+            match val {
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            AppError::Update(format!("элемент MultiString не строка ({name})"))
+                        })?;
+                        units.extend(s.encode_utf16());
+                        units.push(0);
+                    }
+                }
+                // PowerShell 5.1 ConvertTo-Json сериализует массив из 1 строки как скалярную строку, а пустой — как `{}` / `null`.
+                serde_json::Value::String(s) => {
+                    units.extend(s.encode_utf16());
+                    units.push(0);
+                }
+                serde_json::Value::Object(map) if map.is_empty() => {}
+                serde_json::Value::Null => {}
+                _ => {
+                    return Err(AppError::Update(format!(
+                        "ожидался массив или строка MultiString ({name})"
+                    )));
+                }
             }
             units.push(0);
             let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
@@ -1560,7 +1604,7 @@ impl PlatformBackend for WindowsBackend {
         if let Some(ref sid) = user_sid_opt {
             let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
             let sddl_w = to_wide(&sddl);
-            let _ = unsafe {
+            let conv_ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
                     sddl_w.as_ptr(),
                     SDDL_REVISION_1,
@@ -1568,6 +1612,12 @@ impl PlatformBackend for WindowsBackend {
                     ptr::null_mut(),
                 )
             };
+            if conv_ok == 0 || sd_ptr.is_null() {
+                let err = unsafe { GetLastError() };
+                return Err(AppError::Update(format!(
+                    "не удалось сформировать SDDL для mutex синхронизации ({err})"
+                )));
+            }
         }
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -1636,7 +1686,7 @@ impl PlatformBackend for WindowsBackend {
             return;
         }
         let mut buf_len: u32 = 32_768;
-        let mut buf = vec![0u8; buf_len as usize];
+        let mut buf_u64 = vec![0u64; (buf_len as usize).div_ceil(8)];
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         for attempt in 0..3 {
             let rc = unsafe {
@@ -1644,7 +1694,7 @@ impl PlatformBackend for WindowsBackend {
                     AF_INET6 as u32,
                     flags,
                     ptr::null(),
-                    buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                    buf_u64.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
                     &mut buf_len,
                 )
             };
@@ -1654,12 +1704,12 @@ impl PlatformBackend for WindowsBackend {
                 }
                 break;
             }
-            buf.resize(buf_len as usize, 0);
+            buf_u64.resize((buf_len as usize).div_ceil(8), 0);
         }
 
         let mut tunnel_if_indices = HashMap::new();
         let mut native_aliases = Vec::new();
-        let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let mut cur = buf_u64.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !cur.is_null() {
             let ad = unsafe { &*cur };
             if ad.OperStatus == IfOperStatusUp {
@@ -1755,45 +1805,51 @@ impl PlatformBackend for WindowsBackend {
             )));
         }
 
-        let sites_res = match reg_read_raw_value(hkey, "ExceptSites") {
-            None => Ok(BTreeMap::new()),
-            Some((REG_BINARY, raw)) => decode_windows_registry_variant(&raw),
-            Some((other, _)) => Err(AppError::Update(format!(
-                "Conf\\ExceptSites имеет неожиданный тип Registry ({other})"
-            ))),
-        };
-        let mode = reg_read_raw_value(hkey, "routeMode").and_then(|(vt, raw)| match vt {
-            REG_DWORD if raw.len() == 4 => {
-                Some(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-            }
-            REG_SZ | REG_EXPAND_SZ => decode_reg_sz_bytes(&raw).trim().parse::<i32>().ok(),
-            _ => None,
-        });
-        let enabled =
-            reg_read_raw_value(hkey, "sitesSplitTunnelingEnabled").and_then(|(vt, raw)| match vt {
-                REG_SZ | REG_EXPAND_SZ => {
-                    match decode_reg_sz_bytes(&raw)
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "true" | "1" => Some(true),
-                        "false" | "0" => Some(false),
-                        _ => None,
+        let read_res = (|| -> Result<RoutingState> {
+            let sites = match reg_read_raw_value_checked(hkey, "ExceptSites")? {
+                None => BTreeMap::new(),
+                Some((REG_BINARY, raw)) => decode_windows_registry_variant(&raw)?,
+                Some((other, _)) => {
+                    return Err(AppError::Update(format!(
+                        "Conf\\ExceptSites имеет неожиданный тип Registry ({other})"
+                    )));
+                }
+            };
+            let mode =
+                reg_read_raw_value_checked(hkey, "routeMode")?.and_then(|(vt, raw)| match vt {
+                    REG_DWORD if raw.len() == 4 => {
+                        Some(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
                     }
-                }
-                REG_DWORD if raw.len() == 4 => {
-                    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0)
-                }
-                _ => None,
-            });
+                    REG_SZ | REG_EXPAND_SZ => decode_reg_sz_bytes(&raw).trim().parse::<i32>().ok(),
+                    _ => None,
+                });
+            let enabled = reg_read_raw_value_checked(hkey, "sitesSplitTunnelingEnabled")?.and_then(
+                |(vt, raw)| match vt {
+                    REG_SZ | REG_EXPAND_SZ => {
+                        match decode_reg_sz_bytes(&raw)
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "true" | "1" => Some(true),
+                            "false" | "0" => Some(false),
+                            _ => None,
+                        }
+                    }
+                    REG_DWORD if raw.len() == 4 => {
+                        Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0)
+                    }
+                    _ => None,
+                },
+            );
+            Ok(RoutingState {
+                sites,
+                mode,
+                enabled,
+            })
+        })();
         unsafe { RegCloseKey(hkey) };
-
-        Ok(RoutingState {
-            sites: sites_res?,
-            mode,
-            enabled,
-        })
+        read_res
     }
 
     fn snapshot_raw_settings(&self) -> Result<serde_json::Value> {
@@ -1813,45 +1869,53 @@ impl PlatformBackend for WindowsBackend {
         };
 
         let mut values = BTreeMap::new();
-        for name in ROUTING_VALUE_NAMES {
-            if let Some(hk) = opened {
-                if let Some((vt, raw)) = reg_read_raw_value(hk, name) {
-                    if !matches!(
-                        vt,
-                        REG_BINARY | REG_DWORD | REG_QWORD | REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ
-                    ) {
-                        unsafe { RegCloseKey(hk) };
-                        return Err(AppError::Update(format!(
-                            "Неподдерживаемый Registry type {vt} для {name}"
-                        )));
+        let snap_res = (|| -> Result<()> {
+            for name in ROUTING_VALUE_NAMES {
+                if let Some(hk) = opened {
+                    if let Some((vt, raw)) = reg_read_raw_value_checked(hk, name)? {
+                        if !matches!(
+                            vt,
+                            REG_BINARY
+                                | REG_DWORD
+                                | REG_QWORD
+                                | REG_SZ
+                                | REG_EXPAND_SZ
+                                | REG_MULTI_SZ
+                        ) {
+                            return Err(AppError::Update(format!(
+                                "Неподдерживаемый Registry type {vt} для {name}"
+                            )));
+                        }
+                        values.insert(
+                            name.to_string(),
+                            RawRegEntry {
+                                present: true,
+                                reg_type: Some(vt),
+                                data_b64: Some(B64.encode(&raw)),
+                                kind: None,
+                                value: None,
+                            },
+                        );
+                        continue;
                     }
-                    values.insert(
-                        name.to_string(),
-                        RawRegEntry {
-                            present: true,
-                            reg_type: Some(vt),
-                            data_b64: Some(B64.encode(&raw)),
-                            kind: None,
-                            value: None,
-                        },
-                    );
-                    continue;
                 }
+                values.insert(
+                    name.to_string(),
+                    RawRegEntry {
+                        present: false,
+                        reg_type: None,
+                        data_b64: None,
+                        kind: None,
+                        value: None,
+                    },
+                );
             }
-            values.insert(
-                name.to_string(),
-                RawRegEntry {
-                    present: false,
-                    reg_type: None,
-                    data_b64: None,
-                    kind: None,
-                    value: None,
-                },
-            );
-        }
+            Ok(())
+        })();
         if let Some(hk) = opened {
             unsafe { RegCloseKey(hk) };
         }
+        snap_res?;
         Ok(serde_json::to_value(RawRegSnapshot { version: 1, values })?)
     }
 
@@ -1979,11 +2043,18 @@ impl PlatformBackend for WindowsBackend {
                 "Routing Registry backup имеет неожиданные поля".to_string(),
             ));
         }
+        // Полностью декодируем план восстановления до открытия ключа реестра на запись.
+        type RegRestorePlanItem = (&'static str, Option<(u32, Vec<u8>)>);
+        let mut plan: Vec<RegRestorePlanItem> = Vec::with_capacity(ROUTING_VALUE_NAMES.len());
         for name in ROUTING_VALUE_NAMES {
-            if !snap.values.contains_key(name) {
-                return Err(AppError::Update(
-                    "Routing Registry backup имеет неожиданные поля".to_string(),
-                ));
+            let entry = snap.values.get(name).ok_or_else(|| {
+                AppError::Update("Routing Registry backup имеет неожиданные поля".to_string())
+            })?;
+            if entry.present {
+                let decoded = decode_reg_backup_entry(name, entry)?;
+                plan.push((name, Some(decoded)));
+            } else {
+                plan.push((name, None));
             }
         }
 
@@ -1996,7 +2067,7 @@ impl PlatformBackend for WindowsBackend {
                 0,
                 ptr::null(),
                 0,
-                KEY_SET_VALUE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
                 ptr::null(),
                 &mut hkey,
                 ptr::null_mut(),
@@ -2009,35 +2080,49 @@ impl PlatformBackend for WindowsBackend {
         }
 
         let restore_res = (|| -> Result<()> {
-            for name in ROUTING_VALUE_NAMES {
+            for (name, target_opt) in &plan {
                 let name_w = to_wide(name);
-                let entry = &snap.values[name];
-                if !entry.present {
-                    let _ = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                    continue;
-                }
-                let (vt, raw) = decode_reg_backup_entry(name, entry)?;
-                let rc_set = unsafe {
-                    RegSetValueExW(
-                        hkey,
-                        name_w.as_ptr(),
-                        0,
-                        vt,
-                        if raw.is_empty() {
-                            ptr::null()
-                        } else {
-                            raw.as_ptr()
-                        },
-                        raw.len() as u32,
-                    )
-                };
-                if rc_set != ERROR_SUCCESS {
-                    return Err(AppError::Update(format!(
-                        "ошибка восстановления {name}: {rc_set}"
-                    )));
+                match target_opt {
+                    None => {
+                        let rc_del = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                        if rc_del != ERROR_SUCCESS && rc_del != ERROR_FILE_NOT_FOUND {
+                            return Err(AppError::Update(format!(
+                                "ошибка удаления {name} при откате: {rc_del}"
+                            )));
+                        }
+                    }
+                    Some((vt, raw)) => {
+                        let rc_set = unsafe {
+                            RegSetValueExW(
+                                hkey,
+                                name_w.as_ptr(),
+                                0,
+                                *vt,
+                                if raw.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    raw.as_ptr()
+                                },
+                                raw.len() as u32,
+                            )
+                        };
+                        if rc_set != ERROR_SUCCESS {
+                            return Err(AppError::Update(format!(
+                                "ошибка восстановления {name}: {rc_set}"
+                            )));
+                        }
+                    }
                 }
             }
             let _ = unsafe { RegFlushKey(hkey) };
+            for (name, target_opt) in &plan {
+                let actual = reg_read_raw_value_checked(hkey, name)?;
+                if &actual != target_opt {
+                    return Err(AppError::Update(format!(
+                        "read-back после отката не совпал для {name}"
+                    )));
+                }
+            }
             Ok(())
         })();
         unsafe { RegCloseKey(hkey) };
@@ -2532,16 +2617,34 @@ fn launch_amnezia_gui_uipi_safe(exe_path: &Path, args: &[String]) -> Result<()> 
     );
 
     register_scheduled_task_xml(&temp_task, &xml)?;
-    let _ = Command::new("schtasks.exe")
+    let run_out = Command::new("schtasks.exe")
         .args(["/Run", "/TN", &temp_task])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+    if let Ok(ref out) = run_out {
+        if !out.status.success() {
+            let _ = delete_scheduled_task(&temp_task);
+            return Err(AppError::Update(format!(
+                "Не удалось запустить задачу старта AmneziaVPN: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+    } else if let Err(err) = run_out {
+        let _ = delete_scheduled_task(&temp_task);
+        return Err(AppError::Io(err));
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline && !is_amnezia_gui_running_in_current_session() {
         thread::sleep(Duration::from_millis(250));
     }
     let _ = delete_scheduled_task(&temp_task);
+    if !is_amnezia_gui_running_in_current_session() {
+        return Err(AppError::Update(
+            "Задача LeastPrivilege завершилась, но окно AmneziaVPN не появилось за 20 с."
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -2625,7 +2728,7 @@ pub fn run_smb_disable(state_dir: &Path) -> Result<()> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Set-SmbServerConfiguration -EnableMultiChannel $false -Force -ErrorAction Stop; Set-SmbClientConfiguration -EnableMultiChannel $false -Force -ErrorAction Stop",
+            "$origSrv = [bool](Get-SmbServerConfiguration -ErrorAction Stop).EnableMultiChannel; Set-SmbServerConfiguration -EnableMultiChannel $false -Force -ErrorAction Stop; try { Set-SmbClientConfiguration -EnableMultiChannel $false -Force -ErrorAction Stop } catch { Set-SmbServerConfiguration -EnableMultiChannel $origSrv -Force -ErrorAction SilentlyContinue; throw }; if ((Get-SmbServerConfiguration -ErrorAction Stop).EnableMultiChannel -or (Get-SmbClientConfiguration -ErrorAction Stop).EnableMultiChannel) { throw 'SMB multichannel read-back still enabled' }",
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
@@ -2650,7 +2753,7 @@ pub fn run_smb_restore(state_dir: &Path) -> Result<()> {
     let srv_lit = if state.server { "$true" } else { "$false" };
     let cli_lit = if state.client { "$true" } else { "$false" };
     let cmd = format!(
-        "Set-SmbServerConfiguration -EnableMultiChannel {srv_lit} -Force -ErrorAction Stop; Set-SmbClientConfiguration -EnableMultiChannel {cli_lit} -Force -ErrorAction Stop"
+        "Set-SmbServerConfiguration -EnableMultiChannel {srv_lit} -Force -ErrorAction Stop; Set-SmbClientConfiguration -EnableMultiChannel {cli_lit} -Force -ErrorAction Stop; if (([bool](Get-SmbServerConfiguration -ErrorAction Stop).EnableMultiChannel -ne {srv_lit}) -or ([bool](Get-SmbClientConfiguration -ErrorAction Stop).EnableMultiChannel -ne {cli_lit})) {{ throw 'SMB multichannel restore read-back mismatch' }}"
     );
     let out = Command::new(powershell_exe_path())
         .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
@@ -2662,7 +2765,7 @@ pub fn run_smb_restore(state_dir: &Path) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let _ = fs::remove_file(&saved_path);
+    crate::sync::remove_file_if_exists(&saved_path)?;
     Ok(())
 }
 
@@ -2813,15 +2916,32 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
         install_dir.clone()
     };
 
+    if normalized_opts.dry_run {
+        let mut dry_only = normalized_opts.clone();
+        dry_only.allow_vpn_reconnect = false;
+        dry_only.keep_clients_open = false;
+        return run_sync(&backend, &dry_only);
+    }
+
     let existing_sync_xml = query_scheduled_task_xml(&task_name);
     let existing_fast_xml = query_scheduled_task_xml(startup::FAST_TASK_NAME);
+    let fast_owned_by_user = existing_fast_xml.as_deref().is_some_and(|x| {
+        let low = x.to_ascii_lowercase();
+        (low.contains("start-amnezia-fast.ps1") || low.contains("amnezia-route-sync"))
+            && (x.contains(&user_name) || x.contains(&sid))
+    });
     let preserve_daily_schedule = daily_fast_schedule
-        || existing_fast_xml.is_some()
+        || fast_owned_by_user
         || existing_sync_xml
             .as_deref()
             .is_some_and(|x| x.contains("<ScheduleByDay>"));
 
     let _ = stop_scheduled_task(&task_name);
+
+    crate::sync::import_repo_protected_ips_if_present(
+        normalized_opts.source.as_deref(),
+        &effective_state_dir,
+    )?;
 
     // Докатываем прерванную транзакцию, если осталась
     if effective_state_dir
@@ -2849,9 +2969,22 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     run_sync(&backend, &dry_opts)?;
 
     fs::create_dir_all(&install_dir)?;
+    if effective_state_dir != install_dir {
+        let meta = serde_json::json!({
+            "version": 1,
+            "state_dir": effective_state_dir.to_string_lossy(),
+        });
+        atomic_write_private(&install_dir.join("install-meta.json"), &json_bytes(&meta)?)?;
+    } else {
+        let _ = crate::sync::remove_file_if_exists(&install_dir.join("install-meta.json"));
+    }
     let current_exe = std::env::current_exe()?;
     replace_windows_executable(&current_exe, &target_exe)?;
     let _ = fs::remove_file(target_exe.with_extension("old.exe"));
+
+    let mut initial_opts = normalized_opts.clone();
+    initial_opts.prepared_plan = Some(prepared_path);
+    run_sync(&backend, &initial_opts)?;
 
     let xml = build_sync_task_xml(
         &user_name,
@@ -2862,25 +2995,27 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     );
     register_scheduled_task_xml(&task_name, &xml)?;
 
-    // Если была установлена задача быстрого старта v2 (start-amnezia-fast.ps1), бесшовно переводим её на Rust v3,
-    // чтобы удаление update-amnezia-routes.ps1 не сломало автоприменение deferred-update.json при входе в Windows.
-    if let Some(ref fast_xml) = existing_fast_xml {
-        let low_fast = fast_xml.to_ascii_lowercase();
-        if low_fast.contains("start-amnezia-fast.ps1") || low_fast.contains("amnezia-route-sync") {
-            startup::register_fast_startup_task_xml(&user_name, &target_exe, &install_dir)?;
-            let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
-            println!(
-                "Задача быстрого старта {} автоматически обновлена на нативный Rust v3.",
-                startup::FAST_TASK_NAME
-            );
-        }
+    // Если была установлена задача быстрого старта этого пользователя, бесшовно переводим её на Rust v3.
+    if fast_owned_by_user {
+        let fast_enabled = existing_fast_xml.as_deref().is_none_or(|x| {
+            let low = x.to_ascii_lowercase();
+            !(low.contains("<enabled>false</enabled>") && !low.contains("<enabled>true</enabled>"))
+        });
+        startup::register_fast_startup_task_xml_with_opts(
+            &user_name,
+            &target_exe,
+            &install_dir,
+            normalized_opts.state_dir.as_deref(),
+            fast_enabled,
+        )?;
+        let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
+        println!(
+            "Задача быстрого старта {} автоматически обновлена на нативный Rust v3.",
+            startup::FAST_TASK_NAME
+        );
     }
-    // Очищаем устаревший скрипт v2 только после успешной регистрации обеих задач
+    // Очищаем устаревший скрипт v2 только после успешного применения и регистрации обеих задач
     let _ = fs::remove_file(install_dir.join("update-amnezia-routes.ps1"));
-
-    let mut initial_opts = normalized_opts.clone();
-    initial_opts.prepared_plan = Some(prepared_path);
-    run_sync(&backend, &initial_opts)?;
 
     println!("Установлено: {}", target_exe.display());
     if effective_state_dir.join("deferred-update.json").is_file() {
@@ -2930,21 +3065,36 @@ pub fn run_uninstall() -> Result<()> {
     }
 
     if scheduled_task_exists(startup::FAST_TASK_NAME) {
-        let _ = startup::cleanup_fast_startup_task_and_restore_autostart();
+        startup::cleanup_fast_startup_task_and_restore_autostart()?;
     }
 
-    let journal_path = install_dir.join(backend.journal_filename());
-    if journal_path.is_file() {
-        let rec = SyncOptions {
-            recover_only: true,
-            ..Default::default()
-        };
-        run_sync(&backend, &rec)?;
-    }
-    if journal_path.is_file() {
-        return Err(AppError::Update(
-            "Routing recovery не завершён; файлы сохранены.".to_string(),
-        ));
+    let custom_state_dir = fs::read_to_string(install_dir.join("install-meta.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&s)).ok())
+        .and_then(|v| {
+            v.get("state_dir")
+                .and_then(|d| d.as_str())
+                .map(PathBuf::from)
+        });
+    let recover_dirs: Vec<PathBuf> = [Some(install_dir.clone()), custom_state_dir]
+        .into_iter()
+        .flatten()
+        .collect();
+    for dir_to_recover in &recover_dirs {
+        let j_path = dir_to_recover.join(backend.journal_filename());
+        if j_path.is_file() {
+            let rec = SyncOptions {
+                recover_only: true,
+                state_dir: Some(dir_to_recover.clone()),
+                ..Default::default()
+            };
+            run_sync(&backend, &rec)?;
+        }
+        if j_path.is_file() {
+            return Err(AppError::Update(
+                "Routing recovery не завершён; файлы сохранены.".to_string(),
+            ));
+        }
     }
 
     let lock = backend.acquire_lock(&install_dir)?;
@@ -2954,7 +3104,10 @@ pub fn run_uninstall() -> Result<()> {
                 .to_string(),
         ));
     }
-    if journal_path.is_file() {
+    if recover_dirs
+        .iter()
+        .any(|d| d.join(backend.journal_filename()).is_file())
+    {
         return Err(AppError::Update(
             "Updater оставил транзакцию; файлы сохранены. Повторите удаление для восстановления."
                 .to_string(),
@@ -3158,11 +3311,9 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         .unwrap_or_else(|| backend.default_state_dir());
     let routing = backend.read_routing_state()?;
     let managed_path = state_dir.join(backend.managed_filename());
-    let managed_count = fs::read_to_string(&managed_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(strip_utf8_bom(&s)).ok())
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let managed = crate::sync::load_string_list(&managed_path).unwrap_or_default();
+    let managed_count = managed.len();
+    let manual_count = crate::sync::count_manual_entries(&routing.sites, &managed);
     let session = backend.inspect_session(-1)?;
     let (apps_split, has_app_entries, kill_switch, save_logs) =
         inspect_conf_flags(&backend.conf_subkey());
@@ -3183,6 +3334,7 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         }
     );
     println!("Записей под управлением amnezia-route-sync: {managed_count}");
+    println!("Ручных записей пользователя (сохраняются всегда, включая --lite): {manual_count}");
     println!(
         "GUI запущена: {}; VPN-туннель активен: {}",
         session.gui_running, session.connected

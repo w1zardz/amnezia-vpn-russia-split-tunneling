@@ -26,20 +26,21 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format, Clippy, and unit/integration tests
+      - name: Build release binary and run privacy/publication preflight first
         run: |
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets
-      - name: Build release binary and validate repository invariants
-        run: |
-          cargo build --release
+          cargo build --release --locked
           ./target/release/amnezia-route-sync privacy-scan
           ./target/release/amnezia-route-sync catalog
           ./target/release/amnezia-route-sync verify-dist
+          ./target/release/amnezia-route-sync build --dry-run --with-external
           for list in amnezia-ru-direct.json amnezia-ru-direct-lite.json amnezia-ru-direct-ip.json; do
             ./target/release/amnezia-route-sync self-test --source "dist/${list}"
           done
+      - name: Clippy and unit/integration tests
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
       - name: Validate generated bootstrap scripts syntax
         run: |
           cat > "${RUNNER_TEMP}/SHA256SUMS" <<'EOF'
@@ -56,6 +57,8 @@ jobs:
           bash -n "${RUNNER_TEMP}/boot/uninstall-macos.sh"
           sh -n "${RUNNER_TEMP}/boot/install-linux.sh"
           sh -n "${RUNNER_TEMP}/boot/uninstall-linux.sh"
+          grep -q 'releases/download/ru-direct-test-tag/' "${RUNNER_TEMP}/boot/install-windows.bat"
+          grep -q 'WORK_OWNED=1' "${RUNNER_TEMP}/boot/install-windows.bat"
 
   windows:
     runs-on: windows-latest
@@ -70,14 +73,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --all-targets
+          cargo test --locked --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo run -- guard self-test-watch
+          cargo run --locked -- guard self-test-watch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @('amnezia-ru-direct.json', 'amnezia-ru-direct-lite.json', 'amnezia-ru-direct-ip.json')) {
-            cargo run -- self-test --source "dist/$name"
+            cargo run --locked -- self-test --source "dist/$name"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -92,6 +95,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy, CoreFoundation build, and macOS tests
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets
-          cargo run -- self-test --source dist/amnezia-ru-direct-ip.json
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          cargo run --locked -- self-test --source dist/amnezia-ru-direct-ip.json

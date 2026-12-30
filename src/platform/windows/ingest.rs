@@ -306,8 +306,12 @@ pub fn run_youtube_ingest_probe(direct_interface_index: u32) -> Result<bool> {
         direct.alias, direct.index
     );
 
+    let total_deadline = Instant::now() + Duration::from_secs(30);
     let mut rows = Vec::new();
     for domain in YOUTUBE_INGEST_DOMAINS {
+        if Instant::now() >= total_deadline {
+            break;
+        }
         let mut addrs_v4 = BTreeSet::new();
         if let Ok(iter) = (domain, 443u16).to_socket_addrs() {
             for sa in iter {

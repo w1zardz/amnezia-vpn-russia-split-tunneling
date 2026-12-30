@@ -13,8 +13,7 @@ use crate::catalog::{
 };
 use crate::error::{AppError, Result};
 use crate::ipv4::{
-    Ipv4Cidr, collapse_checked, collapse_cidrs, invert_networks, parse_canonical_ipv4,
-    parse_public_cidr,
+    Ipv4Cidr, collapse_checked, invert_networks, parse_canonical_ipv4, parse_public_cidr,
 };
 use crate::util::{atomic_write, json_bytes, strip_utf8_bom};
 
@@ -152,7 +151,7 @@ pub fn snapshot_routes(
     for c in cidrs {
         base_input.push(Ipv4Cidr::parse_strict(c)?);
     }
-    let base = collapse_cidrs(base_input);
+    let base = crate::ipv4::collapse_cidrs_bounded(base_input, crate::ipv4::MIN_PREFIXLEN);
 
     let mut extra = Vec::new();
     for domain in domains {
@@ -166,33 +165,33 @@ pub fn snapshot_routes(
     let mut all = Vec::with_capacity(base.len() + extra.len());
     all.extend_from_slice(&base);
     all.extend_from_slice(&extra);
-    let collapsed = collapse_cidrs(all);
+    let collapsed = crate::ipv4::collapse_cidrs_bounded(all, crate::ipv4::MIN_PREFIXLEN);
     if collapsed.len() <= max_routes {
         return Ok(collapsed.into_iter().map(|n| n.to_string()).collect());
     }
 
-    let bounds: Vec<(u32, u32)> = base.iter().map(|n| (n.start(), n.end())).collect();
-    let mut kept = base.clone();
-    let mut room = max_routes.saturating_sub(base.len());
+    let mut kept = base;
+    if kept.len() > max_routes {
+        kept.truncate(max_routes);
+        return Ok(kept.into_iter().map(|n| n.to_string()).collect());
+    }
     let mut seen = HashSet::new();
     for net in extra {
         if !seen.insert(net) {
             continue;
         }
         let addr = net.start();
-        if bounds.iter().any(|&(lo, hi)| lo <= addr && addr <= hi) {
+        if kept.iter().any(|n| n.start() <= addr && addr <= n.end()) {
             continue;
         }
-        if room == 0 {
-            break;
+        let mut candidate = kept.clone();
+        candidate.push(net);
+        let next = crate::ipv4::collapse_cidrs_bounded(candidate, crate::ipv4::MIN_PREFIXLEN);
+        if next.len() <= max_routes {
+            kept = next;
         }
-        kept.push(net);
-        room -= 1;
     }
-    Ok(collapse_cidrs(kept)
-        .into_iter()
-        .map(|n| n.to_string())
-        .collect())
+    Ok(kept.into_iter().map(|n| n.to_string()).collect())
 }
 
 pub fn import_entries<'a>(
@@ -316,7 +315,7 @@ pub fn route_metrics(
     let candidates = networks.len();
     let unique_set: HashSet<Ipv4Cidr> = networks.iter().copied().collect();
     let unique = unique_set.len();
-    let compacted = collapse_cidrs(networks).len();
+    let compacted = crate::ipv4::collapse_cidrs_bounded(networks, crate::ipv4::MIN_PREFIXLEN).len();
     Ok(RouteMetrics {
         candidates,
         unique,
@@ -336,7 +335,10 @@ pub fn load_personal(path: &Path) -> Result<(Vec<String>, Vec<String>, Vec<Ipv4A
     };
     let where_label = path.to_string_lossy();
     let mut domains = BTreeSet::new();
-    if let Some(arr) = obj.get("domains").and_then(|v| v.as_array()) {
+    if let Some(dom_val) = obj.get("domains") {
+        let arr = dom_val.as_array().ok_or_else(|| {
+            AppError::Build(format!("{where_label}: domains должен быть списком"))
+        })?;
         for v in arr {
             let s = v.as_str().ok_or_else(|| {
                 AppError::Build(format!("{where_label}: домен должен быть строкой"))
@@ -345,7 +347,10 @@ pub fn load_personal(path: &Path) -> Result<(Vec<String>, Vec<String>, Vec<Ipv4A
         }
     }
     let mut cidrs = BTreeSet::new();
-    if let Some(arr) = obj.get("cidrs").and_then(|v| v.as_array()) {
+    if let Some(cidr_val) = obj.get("cidrs") {
+        let arr = cidr_val
+            .as_array()
+            .ok_or_else(|| AppError::Build(format!("{where_label}: cidrs должен быть списком")))?;
         for v in arr {
             let s = v.as_str().ok_or_else(|| {
                 AppError::Build(format!("{where_label}: CIDR должен быть строкой"))
@@ -354,7 +359,10 @@ pub fn load_personal(path: &Path) -> Result<(Vec<String>, Vec<String>, Vec<Ipv4A
         }
     }
     let mut protected = Vec::new();
-    if let Some(arr) = obj.get("protected_ips").and_then(|v| v.as_array()) {
+    if let Some(prot_val) = obj.get("protected_ips") {
+        let arr = prot_val.as_array().ok_or_else(|| {
+            AppError::Build(format!("{where_label}: protected_ips должен быть списком"))
+        })?;
         for v in arr {
             let s = v.as_str().ok_or_else(|| {
                 AppError::Build(format!(
@@ -834,6 +842,12 @@ pub fn run_build(options: &BuildOptions) -> Result<Manifest> {
         prefixes = curated_prefixes(&prefixes, &reviewed);
     }
 
+    if !options.no_ips && options.domain_ips.is_some() && !domain_ips_path.exists() {
+        return Err(AppError::Build(format!(
+            "указанный файл снимка DNS не найден: {}",
+            domain_ips_path.display()
+        )));
+    }
     let domain_ips = if options.no_ips || !domain_ips_path.exists() {
         None
     } else {
@@ -854,14 +868,19 @@ pub fn run_build(options: &BuildOptions) -> Result<Manifest> {
         &personal_domains,
         &personal_cidrs,
     )?;
-    let (full_domains, kept_subdomains, kept_roots, subdomains_dropped, roots_dropped) =
-        fit_full_list(
-            &base_domains,
-            &raw_full_cidrs,
-            &external_domains,
-            &external_roots,
-            MAX_FULL_ENTRIES,
-        )?;
+    let (
+        mut full_domains,
+        mut kept_subdomains,
+        mut kept_roots,
+        mut subdomains_dropped,
+        mut roots_dropped,
+    ) = fit_full_list(
+        &base_domains,
+        &raw_full_cidrs,
+        &external_domains,
+        &external_roots,
+        MAX_FULL_ENTRIES,
+    )?;
     let (lite_domains, raw_lite_cidrs) = build_tier_lists(
         &services,
         &prefixes,
@@ -873,12 +892,44 @@ pub fn run_build(options: &BuildOptions) -> Result<Manifest> {
     let empty_ips = BTreeMap::new();
     let ips_ref = domain_ips.as_ref().unwrap_or(&empty_ips);
 
-    let full_cidrs = snapshot_routes(
+    let full_route_budget = if options.with_external {
+        2_000
+    } else {
+        MAX_EFFECTIVE_ROUTES
+    };
+    let mut full_cidrs = snapshot_routes(
         &full_domains,
         &raw_full_cidrs,
         ips_ref,
-        MAX_EFFECTIVE_ROUTES,
+        full_route_budget.min(MAX_ROUTES),
     )?;
+    while full_domains.len() + full_cidrs.len() > MAX_FULL_ENTRIES
+        && (!kept_roots.is_empty() || !kept_subdomains.is_empty())
+    {
+        let excess = (full_domains.len() + full_cidrs.len()) - MAX_FULL_ENTRIES;
+        let trim_roots = excess.min(kept_roots.len());
+        if trim_roots > 0 {
+            kept_roots.truncate(kept_roots.len() - trim_roots);
+            roots_dropped += trim_roots;
+        }
+        let rem_excess = excess - trim_roots;
+        if rem_excess > 0 && !kept_subdomains.is_empty() {
+            let trim_subs = rem_excess.min(kept_subdomains.len());
+            kept_subdomains.truncate(kept_subdomains.len() - trim_subs);
+            subdomains_dropped += trim_subs;
+        }
+        let mut rebuilt: BTreeSet<String> = base_domains.iter().cloned().collect();
+        rebuilt.extend(kept_subdomains.iter().cloned());
+        rebuilt.extend(kept_roots.iter().cloned());
+        full_domains = rebuilt.into_iter().collect();
+        full_cidrs = snapshot_routes(
+            &full_domains,
+            &raw_full_cidrs,
+            ips_ref,
+            full_route_budget.min(MAX_ROUTES),
+        )?;
+    }
+
     let lite_cidrs = snapshot_routes(
         &lite_domains,
         &raw_lite_cidrs,
@@ -900,10 +951,34 @@ pub fn run_build(options: &BuildOptions) -> Result<Manifest> {
         "lite-список",
         MAX_ENTRIES,
     )?;
+    if !protected.is_empty() {
+        let prot_set: HashSet<String> = protected.iter().map(ToString::to_string).collect();
+        for (label, doms) in [
+            ("полный список", &full_domains),
+            ("lite-список", &lite_domains),
+        ] {
+            for dom in doms {
+                if let Some(d_ips) = ips_ref.get(dom) {
+                    if let Some(hit) = d_ips.iter().find(|ip| prot_set.contains(*ip)) {
+                        return Err(AppError::Build(format!(
+                            "{label}: снимок DNS домена {dom} накрывает защищённый IP {hit}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     let full_entries = import_entries(&full_domains, &full_cidrs, domain_ips.as_ref());
     let lite_entries = import_entries(&lite_domains, &lite_cidrs, domain_ips.as_ref());
     let ip_entries = import_entries(&[], &full_cidrs, None);
+    if !(crate::sync::MIN_ROUTES..=MAX_ROUTES).contains(&ip_entries.len()) {
+        return Err(AppError::Build(format!(
+            "ip-список: {} сетей вне допустимого диапазона {}..{MAX_ROUTES}",
+            ip_entries.len(),
+            crate::sync::MIN_ROUTES
+        )));
+    }
 
     let full_metrics = route_metrics(&full_domains, &full_cidrs, ips_ref)?;
     let lite_metrics = route_metrics(&lite_domains, &lite_cidrs, ips_ref)?;
