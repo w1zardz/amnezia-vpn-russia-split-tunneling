@@ -3020,7 +3020,7 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     println!("Установлено: {}", target_exe.display());
     if effective_state_dir.join("deferred-update.json").is_file() {
         println!(
-            "Первичное применение отложено: VPN работает. Проверенный список сохранён в deferred-update.json."
+            "Первичное применение отложено (причина указана выше). Проверенный список сохранён в deferred-update.json и применится при следующем запуске AmneziaVPN."
         );
     }
     if preserve_daily_schedule {
