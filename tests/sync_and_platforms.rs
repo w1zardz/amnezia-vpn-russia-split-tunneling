@@ -1277,6 +1277,38 @@ fn windows_isolated_registry_sync_and_wfp_guard_validation() {
         .unwrap();
     assert_eq!(backend.read_routing_state().unwrap(), after);
 
+    // Legacy PowerShell v2 registry backup (`kind` + `value`) compatibility test (Round 5 P0)
+    let after_sites_b64 = raw_snap["values"]["ExceptSites"]["data_b64"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    backend
+        .write_and_verify_routing_state(
+            &RoutingState {
+                sites: BTreeMap::new(),
+                mode: Some(0),
+                enabled: Some(false),
+            },
+            &pre_srv_hash,
+        )
+        .unwrap();
+    let legacy_v2_snap = serde_json::json!({
+        "version": 1,
+        "values": {
+            "ExceptSites": { "present": true, "kind": "Binary", "value": after_sites_b64 },
+            "routeMode": { "present": true, "kind": "DWord", "value": "2" },
+            "sitesSplitTunnelingEnabled": { "present": true, "kind": "String", "value": "true" }
+        }
+    });
+    backend
+        .restore_raw_settings(&legacy_v2_snap, &pre_srv_hash)
+        .unwrap();
+    assert_eq!(
+        backend.read_routing_state().unwrap(),
+        after,
+        "legacy PowerShell v2 registry snapshot must restore cleanly in Rust v3"
+    );
+
     // WFP Guard config validation & real Win32 interface notification watch self-test
     let guard_cfg = tmp.path().join("programs.txt");
     let current_exe = std::env::current_exe().unwrap();
@@ -1809,4 +1841,44 @@ fn macos_corefoundation_preferences_and_exited_pid_isolation_test() {
     let exited_pid = child.id();
     let _ = child.wait().unwrap();
     assert_eq!(pid_executable_path(exited_pid).unwrap(), None);
+}
+
+#[test]
+fn round5_analyze_log_attempts_limit_and_startup_disable_app_split_cli() {
+    use amnezia_route_sync::cli::{Cli, Commands, StartupCommand};
+    use clap::Parser;
+
+    let parsed_att5 =
+        Cli::try_parse_from(["amnezia-route-sync", "analyze-log", "--attempts", "5"]).unwrap();
+    match parsed_att5.command {
+        Some(Commands::AnalyzeLog { logs, attempts, .. }) => {
+            assert!(logs.is_empty());
+            assert_eq!(attempts, Some(5));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let parsed_att_all =
+        Cli::try_parse_from(["amnezia-route-sync", "analyze-log", "--attempts"]).unwrap();
+    match parsed_att_all.command {
+        Some(Commands::AnalyzeLog { logs, attempts, .. }) => {
+            assert!(logs.is_empty());
+            assert_eq!(attempts, Some(0));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let parsed_startup = Cli::try_parse_from([
+        "amnezia-route-sync",
+        "startup",
+        "install",
+        "--disable-app-split",
+    ])
+    .unwrap();
+    match parsed_startup.command {
+        Some(Commands::Startup {
+            action: StartupCommand::Install {
+                disable_app_split, ..
+            },
+        }) => assert!(disable_app_split),
+        other => panic!("unexpected command: {other:?}"),
+    }
 }

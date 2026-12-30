@@ -19,10 +19,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, FALSE, FILETIME,
-    FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_MORE_ITEMS, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS,
+    FALSE, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
@@ -30,13 +30,16 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET6, AF_UNSPEC, SOCKADDR_IN6, SOCKADDR_INET};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenUser,
+    GetTokenInformation, LookupAccountSidW, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FlushFileBuffers, OPEN_EXISTING, ReadFile, SYNCHRONIZE,
+    WriteFile,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -58,8 +61,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
-    OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateMutexExW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, MUTEX_MODIFY_STATE,
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, ReleaseMutex, TerminateProcess, WaitForSingleObject,
 };
 
@@ -310,12 +313,31 @@ pub fn delete_scheduled_task(task_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn scheduled_task_exists(task_name: &str) -> bool {
+pub(crate) fn scheduled_task_exists(task_name: &str) -> bool {
     Command::new("schtasks.exe")
         .args(["/Query", "/TN", task_name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+pub(crate) fn query_scheduled_task_xml(task_name: &str) -> Option<String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", task_name, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    if out.stdout.starts_with(&[0xFF, 0xFE]) && (out.stdout.len() & 1) == 0 {
+        let mut u16s = Vec::with_capacity(out.stdout.len() / 2);
+        for chunk in out.stdout[2..].chunks_exact(2) {
+            u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        return Some(String::from_utf16_lossy(&u16s));
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 // --- SCM & Services ----------------------------------------------------------
@@ -1379,10 +1401,103 @@ impl WindowsBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RawRegEntry {
     present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reg_type: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     data_b64: Option<String>,
+    /// Совместимость со старым форматом снимка PowerShell v2 (`kind` + `value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<serde_json::Value>,
+}
+
+fn decode_reg_backup_entry(name: &str, entry: &RawRegEntry) -> Result<(u32, Vec<u8>)> {
+    if let (Some(vt), Some(b64)) = (entry.reg_type, entry.data_b64.as_deref()) {
+        let raw = B64
+            .decode(b64)
+            .map_err(|_| AppError::Update(format!("повреждён base64 в backup ({name})")))?;
+        return Ok((vt, raw));
+    }
+    let Some(kind_str) = entry.kind.as_deref() else {
+        return Err(AppError::Update(format!(
+            "отсутствует reg_type/kind в backup ({name})"
+        )));
+    };
+    let val = entry
+        .value
+        .as_ref()
+        .ok_or_else(|| AppError::Update(format!("отсутствует value в backup ({name})")))?;
+    match kind_str.to_ascii_lowercase().as_str() {
+        "binary" => {
+            let b64 = val
+                .as_str()
+                .ok_or_else(|| AppError::Update(format!("ожидалась строка base64 ({name})")))?;
+            let raw = B64
+                .decode(b64)
+                .map_err(|_| AppError::Update(format!("повреждён base64 в v2 backup ({name})")))?;
+            Ok((REG_BINARY, raw))
+        }
+        "dword" => {
+            let n: u32 = match val {
+                serde_json::Value::Number(num) => num
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| AppError::Update(format!("некорректный DWord ({name})")))?,
+                serde_json::Value::String(s) => s
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| AppError::Update(format!("некорректный DWord ({name})")))?,
+                _ => return Err(AppError::Update(format!("некорректный DWord ({name})"))),
+            };
+            Ok((REG_DWORD, n.to_le_bytes().to_vec()))
+        }
+        "qword" => {
+            let n: u64 = match val {
+                serde_json::Value::Number(num) => num
+                    .as_u64()
+                    .ok_or_else(|| AppError::Update(format!("некорректный QWord ({name})")))?,
+                serde_json::Value::String(s) => s
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| AppError::Update(format!("некорректный QWord ({name})")))?,
+                _ => return Err(AppError::Update(format!("некорректный QWord ({name})"))),
+            };
+            Ok((REG_QWORD, n.to_le_bytes().to_vec()))
+        }
+        "string" | "expandstring" => {
+            let vt = if kind_str.eq_ignore_ascii_case("expandstring") {
+                REG_EXPAND_SZ
+            } else {
+                REG_SZ
+            };
+            let s = val
+                .as_str()
+                .ok_or_else(|| AppError::Update(format!("ожидалась строка в backup ({name})")))?;
+            let wide = to_wide(s);
+            let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
+            Ok((vt, bytes))
+        }
+        "multistring" => {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| AppError::Update(format!("ожидался массив MultiString ({name})")))?;
+            let mut units: Vec<u16> = Vec::new();
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    AppError::Update(format!("элемент MultiString не строка ({name})"))
+                })?;
+                units.extend(s.encode_utf16());
+                units.push(0);
+            }
+            units.push(0);
+            let bytes: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+            Ok((REG_MULTI_SZ, bytes))
+        }
+        other => Err(AppError::Update(format!(
+            "Неподдерживаемый Registry kind {other} в backup ({name})"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1425,21 +1540,59 @@ impl PlatformBackend for WindowsBackend {
 
     fn acquire_lock(&self, state_dir: &Path) -> Result<Option<Box<dyn std::any::Any>>> {
         fs::create_dir_all(state_dir)?;
-        let mutex_name = if self.is_test_mode() {
+        let (mutex_name, user_sid_opt) = if self.is_test_mode() {
             let mut h = Sha256::new();
             h.update(self.reg_root.as_bytes());
             let tag = format!("{:x}", h.finalize());
-            format!("Local\\Amnezia-Split-Route-Sync-Test-{}", &tag[..16])
+            (
+                format!("Local\\Amnezia-Split-Route-Sync-Test-{}", &tag[..16]),
+                None,
+            )
         } else {
             let (_, sid) = current_user_name_and_sid()?;
-            format!("Global\\Amnezia-Split-Route-Sync-{sid}")
+            (format!("Global\\Amnezia-Split-Route-Sync-{sid}"), Some(sid))
         };
         let name_w = to_wide(&mutex_name);
-        let handle = unsafe { CreateMutexW(ptr::null(), FALSE, name_w.as_ptr()) };
+
+        // Явный DACL (SYSTEM + Administrators + текущий SID) и доступ SYNCHRONIZE | MUTEX_MODIFY_STATE,
+        // чтобы процессы с разным UAC IL (HighestAvailable и LeastPrivilege) никогда не ловили Access Denied.
+        let mut sd_ptr: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        if let Some(ref sid) = user_sid_opt {
+            let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})");
+            let sddl_w = to_wide(&sddl);
+            let _ = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd_ptr,
+                    ptr::null_mut(),
+                )
+            };
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: FALSE,
+        };
+        let sa_ptr = if sd_ptr.is_null() {
+            ptr::null()
+        } else {
+            &sa as *const SECURITY_ATTRIBUTES
+        };
+
+        let handle =
+            unsafe { CreateMutexExW(sa_ptr, name_w.as_ptr(), 0, SYNCHRONIZE | MUTEX_MODIFY_STATE) };
+        let last_err = unsafe { GetLastError() };
+        if !sd_ptr.is_null() {
+            unsafe { LocalFree(sd_ptr) };
+        }
         if handle.is_null() {
+            if last_err == ERROR_ACCESS_DENIED {
+                // Захвачен привилегированным экземпляром старой версии (v2 PowerShell с дефолтным DACL).
+                return Ok(None);
+            }
             return Err(AppError::Update(format!(
-                "не удалось создать mutex синхронизации ({})",
-                unsafe { GetLastError() }
+                "не удалось создать mutex синхронизации ({last_err})"
             )));
         }
         let wait = unsafe { WaitForSingleObject(handle, 5_000) };
@@ -1678,6 +1831,8 @@ impl PlatformBackend for WindowsBackend {
                             present: true,
                             reg_type: Some(vt),
                             data_b64: Some(B64.encode(&raw)),
+                            kind: None,
+                            value: None,
                         },
                     );
                     continue;
@@ -1689,6 +1844,8 @@ impl PlatformBackend for WindowsBackend {
                     present: false,
                     reg_type: None,
                     data_b64: None,
+                    kind: None,
+                    value: None,
                 },
             );
         }
@@ -1859,16 +2016,7 @@ impl PlatformBackend for WindowsBackend {
                     let _ = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
                     continue;
                 }
-                let vt = entry
-                    .reg_type
-                    .ok_or_else(|| AppError::Update("отсутствует reg_type в backup".to_string()))?;
-                let b64 = entry
-                    .data_b64
-                    .as_deref()
-                    .ok_or_else(|| AppError::Update("отсутствует data_b64 в backup".to_string()))?;
-                let raw = B64
-                    .decode(b64)
-                    .map_err(|_| AppError::Update("повреждён base64 в backup".to_string()))?;
+                let (vt, raw) = decode_reg_backup_entry(name, entry)?;
                 let rc_set = unsafe {
                     RegSetValueExW(
                         hkey,
@@ -2665,6 +2813,14 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
         install_dir.clone()
     };
 
+    let existing_sync_xml = query_scheduled_task_xml(&task_name);
+    let existing_fast_xml = query_scheduled_task_xml(startup::FAST_TASK_NAME);
+    let preserve_daily_schedule = daily_fast_schedule
+        || existing_fast_xml.is_some()
+        || existing_sync_xml
+            .as_deref()
+            .is_some_and(|x| x.contains("<ScheduleByDay>"));
+
     let _ = stop_scheduled_task(&task_name);
 
     // Докатываем прерванную транзакцию, если осталась
@@ -2696,17 +2852,31 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     let current_exe = std::env::current_exe()?;
     replace_windows_executable(&current_exe, &target_exe)?;
     let _ = fs::remove_file(target_exe.with_extension("old.exe"));
-    // Очищаем устаревший скрипт v2, если он оставался
-    let _ = fs::remove_file(install_dir.join("update-amnezia-routes.ps1"));
 
     let xml = build_sync_task_xml(
         &user_name,
         &target_exe,
         &install_dir,
         &normalized_opts,
-        daily_fast_schedule,
+        preserve_daily_schedule,
     );
     register_scheduled_task_xml(&task_name, &xml)?;
+
+    // Если была установлена задача быстрого старта v2 (start-amnezia-fast.ps1), бесшовно переводим её на Rust v3,
+    // чтобы удаление update-amnezia-routes.ps1 не сломало автоприменение deferred-update.json при входе в Windows.
+    if let Some(ref fast_xml) = existing_fast_xml {
+        let low_fast = fast_xml.to_ascii_lowercase();
+        if low_fast.contains("start-amnezia-fast.ps1") || low_fast.contains("amnezia-route-sync") {
+            startup::register_fast_startup_task_xml(&user_name, &target_exe, &install_dir)?;
+            let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
+            println!(
+                "Задача быстрого старта {} автоматически обновлена на нативный Rust v3.",
+                startup::FAST_TASK_NAME
+            );
+        }
+    }
+    // Очищаем устаревший скрипт v2 только после успешной регистрации обеих задач
+    let _ = fs::remove_file(install_dir.join("update-amnezia-routes.ps1"));
 
     let mut initial_opts = normalized_opts.clone();
     initial_opts.prepared_plan = Some(prepared_path);
@@ -2718,7 +2888,7 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
             "Первичное применение отложено: VPN работает. Проверенный список сохранён в deferred-update.json."
         );
     }
-    if daily_fast_schedule {
+    if preserve_daily_schedule {
         println!("Обновление: ежедневно в 07:30 по местному времени.");
     } else {
         println!("Обновление: раз в неделю, в воскресенье в 12:00 по местному времени.");
@@ -2926,6 +3096,60 @@ impl PathEqIgnoreCase for Path {
     }
 }
 
+fn describe_scheduled_task(task_name: &str) -> &'static str {
+    let Some(xml) = query_scheduled_task_xml(task_name) else {
+        return if scheduled_task_exists(task_name) {
+            "установлена (нет доступа к XML без прав администратора)"
+        } else {
+            "отсутствует"
+        };
+    };
+    let low = xml.to_ascii_lowercase();
+    if low.contains("<enabled>false</enabled>") && !low.contains("<enabled>true</enabled>") {
+        return "отключена";
+    }
+    if low.contains("update-amnezia-routes.ps1") || low.contains("start-amnezia-fast.ps1") {
+        return "УСТАРЕЛА (PowerShell v2 — обновите через amnezia-route-sync install от имени администратора)";
+    }
+    if low.contains("amnezia-route-sync.exe") {
+        return "установлена (нативный Rust v3)";
+    }
+    "установлена (нестандартное действие)"
+}
+
+pub(crate) fn inspect_conf_flags(conf_subkey: &str) -> (bool, bool, bool, bool) {
+    let sub_w = to_wide(conf_subkey);
+    let mut hkey: HKEY = ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return (false, false, false, false);
+    }
+    let read_bool = |name: &str| -> bool {
+        match reg_read_raw_value(hkey, name) {
+            Some((REG_SZ | REG_EXPAND_SZ, raw)) => {
+                let s = decode_reg_sz_bytes(&raw);
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1")
+            }
+            Some((REG_DWORD, raw)) if raw.len() == 4 => {
+                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0
+            }
+            _ => false,
+        }
+    };
+    let apps_split = read_bool("appsSplitTunnelingEnabled");
+    let kill_switch = read_bool("killSwitchEnabled");
+    let save_logs = read_bool("saveLogs");
+    let has_app_entries = ["ExceptApps", "ForwardApps"].into_iter().any(|k| {
+        reg_read_raw_value(hkey, k).is_some_and(|(_, raw)| {
+            // Пустой JSON-массив `[]` в QVariant весит ~36 байт; непустой список EXE > 64 байт.
+            raw.len() > 64
+        })
+    });
+    unsafe { RegCloseKey(hkey) };
+    (apps_split, has_app_entries, kill_switch, save_logs)
+}
+
 pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
     let backend = WindowsBackend::new();
     backend.warn_broken_ipv6();
@@ -2940,6 +3164,8 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         .map(|v| v.len())
         .unwrap_or(0);
     let session = backend.inspect_session(-1)?;
+    let (apps_split, has_app_entries, kill_switch, save_logs) =
+        inspect_conf_flags(&backend.conf_subkey());
 
     println!("Ветка реестра: HKCU\\{}", backend.conf_subkey());
     println!("Записей в Conf\\ExceptSites: {}", routing.sites.len());
@@ -2947,6 +3173,14 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
     println!(
         "sitesSplitTunnelingEnabled: {:?} (нужно Some(true))",
         routing.enabled
+    );
+    println!(
+        "killSwitchEnabled: {kill_switch}; appsSplitTunnelingEnabled: {apps_split} (программ в списке: {}); saveLogs: {save_logs}",
+        if has_app_entries {
+            "есть"
+        } else {
+            "нет"
+        }
     );
     println!("Записей под управлением amnezia-route-sync: {managed_count}");
     println!(
@@ -2957,11 +3191,29 @@ pub fn run_status(state_dir_override: Option<&Path>) -> Result<()> {
         let task_name = format!("Amnezia-Split-Route-Sync-{sid}");
         println!(
             "Задача Планировщика ({task_name}): {}",
-            if scheduled_task_exists(&task_name) {
-                "установлена"
-            } else {
-                "отсутствует"
-            }
+            describe_scheduled_task(&task_name)
+        );
+    }
+    println!(
+        "Задача быстрого старта ({}): {}",
+        startup::FAST_TASK_NAME,
+        describe_scheduled_task(startup::FAST_TASK_NAME)
+    );
+    if apps_split {
+        println!(
+            "ПОДСКАЗКА (скорость подключения): включено раздельное туннелирование приложений (mullvad-split-tunnel.sys, Amnezia Issue #1996) — это замедляет подъём туннеля и может вызывать зависание «Подключение...»."
+        );
+    }
+    if routing.sites.len() > 1100 {
+        let wfp_count = if kill_switch {
+            routing.sites.len() * 2
+        } else {
+            0
+        };
+        println!(
+            "ПОДСКАЗКА (скорость подключения): при каждом старте служба Amnezia синхронно ставит {} маршрутов и {} WFP-фильтров. Для ускорения подключения используйте профиль --lite (~1010 маршрутов).",
+            routing.sites.len(),
+            wfp_count
         );
     }
 

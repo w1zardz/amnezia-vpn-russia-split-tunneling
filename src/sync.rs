@@ -831,6 +831,17 @@ fn validate_prepared_address_map(
     Ok(out)
 }
 
+fn domains_needing_client_dns(list: &ParsedImportList, youtube_ingest_direct: bool) -> Vec<String> {
+    list.domains
+        .iter()
+        .filter(|d| {
+            !list.domain_addresses.contains_key(*d)
+                || (youtube_ingest_direct && YOUTUBE_INGEST_DOMAINS.contains(&d.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn load_prepared_plan(
     path: &Path,
     source: &str,
@@ -898,7 +909,8 @@ pub fn load_prepared_plan(
         15
     };
     let dns = if dns_age.num_minutes() >= max_age_mins {
-        resolve_client_domains(&list.domains, cache_path, options.dns_cache_hours, 45, 24)
+        let need_dns = domains_needing_client_dns(&list, options.youtube_ingest_direct);
+        resolve_client_domains(&need_dns, cache_path, options.dns_cache_hours, 45, 24)
     } else {
         DnsResolution {
             addresses,
@@ -1641,8 +1653,9 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
                 l.domains = doms.into_iter().collect();
             }
             let d = if use_compaction {
+                let need_dns = domains_needing_client_dns(&l, options.youtube_ingest_direct);
                 Some(resolve_client_domains(
-                    &l.domains,
+                    &need_dns,
                     &dns_cache_path,
                     options.dns_cache_hours,
                     45,
@@ -1675,10 +1688,16 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
 
     let (entries, plan_opt, skipped_domains) = if use_compaction {
         let dns = dns_opt.as_ref().unwrap();
+        let covered_domains = list
+            .domains
+            .iter()
+            .filter(|d| list.domain_addresses.contains_key(*d) || dns.addresses.contains_key(*d))
+            .count();
         println!(
-            "DNS: {} из {} доменов с публичными IPv4; кэш: {}",
-            dns.addresses.len(),
+            "DNS: {} из {} доменов с публичными IPv4 (локальный дорезолв: {}, кэш: {})",
+            covered_domains,
             list.domains.len(),
+            dns.addresses.len(),
             dns.cached
         );
         let current_sites = backend
@@ -1738,10 +1757,11 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     }
 
     if let (Some(dns), Some(plan)) = (&dns_opt, &plan_opt) {
+        let need_dns = domains_needing_client_dns(&list, options.youtube_ingest_direct);
         let cache_doc = DnsCacheDoc {
             version: 1,
             updated_at: dns.updated_at.clone(),
-            domains: list.domains.clone(),
+            domains: need_dns,
             addresses: dns.addresses.clone(),
             last_known_addresses: plan.domain_addresses.clone(),
         };
@@ -1836,7 +1856,12 @@ pub fn run_sync(backend: &dyn PlatformBackend, options: &SyncOptions) -> Result<
     status.insert("manual_entries_preserved", serde_json::json!(manual_count));
     status.insert("app_version", serde_json::json!(app_version));
     if let Some(ref dns) = dns_opt {
-        status.insert("dns_resolved_count", serde_json::json!(dns.addresses.len()));
+        let covered_domains = list
+            .domains
+            .iter()
+            .filter(|d| list.domain_addresses.contains_key(*d) || dns.addresses.contains_key(*d))
+            .count();
+        status.insert("dns_resolved_count", serde_json::json!(covered_domains));
         status.insert(
             "dns_cache_hours",
             serde_json::json!(options.dns_cache_hours),

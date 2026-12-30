@@ -495,14 +495,78 @@ pub fn compare_state(report: &LogReport, state: &serde_json::Value) -> PlanCompa
     }
 }
 
+pub fn discover_default_amnezia_logs() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            candidates.push(
+                Path::new(&appdata)
+                    .join("AmneziaVPN.ORG")
+                    .join("AmneziaVPN")
+                    .join("log")
+                    .join("AmneziaVPN.log"),
+            );
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                Path::new(&local)
+                    .join("AmneziaVPN.ORG")
+                    .join("AmneziaVPN")
+                    .join("log")
+                    .join("AmneziaVPN.log"),
+            );
+        }
+        let prog_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        candidates.push(
+            Path::new(&prog_data)
+                .join("AmneziaVPN")
+                .join("log")
+                .join("AmneziaVPN-service.log"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let h = Path::new(&home);
+            candidates.push(h.join("Library/Logs/AmneziaVPN/AmneziaVPN.log"));
+            candidates.push(
+                h.join("Library/Application Support/AmneziaVPN.ORG/AmneziaVPN/log/AmneziaVPN.log"),
+            );
+        }
+        candidates.push(PathBuf::from("/var/log/AmneziaVPN/AmneziaVPN-service.log"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            candidates.push(Path::new(&xdg).join("AmneziaVPN.ORG/AmneziaVPN/log/AmneziaVPN.log"));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(
+                Path::new(&home).join(".local/share/AmneziaVPN.ORG/AmneziaVPN/log/AmneziaVPN.log"),
+            );
+        }
+        candidates.push(PathBuf::from("/var/log/AmneziaVPN/AmneziaVPN-service.log"));
+    }
+
+    let mut found = Vec::new();
+    for p in candidates {
+        if p.is_file() && !found.contains(&p) {
+            found.push(p);
+        }
+    }
+    found
+}
+
 pub fn run_analyze_log(
     logs: &[PathBuf],
     since_str: Option<&str>,
     latest_connection: bool,
-    attempts: bool,
+    attempts: Option<usize>,
     state_path: Option<&Path>,
 ) -> Result<()> {
-    if attempts && latest_connection {
+    if attempts.is_some() && latest_connection {
         return Err(AppError::LogAnalyze(
             "--attempts и --latest-connection нельзя совмещать".to_string(),
         ));
@@ -516,9 +580,24 @@ pub fn run_analyze_log(
         None
     };
 
-    let mut all_text = Vec::with_capacity(logs.len());
-    for path in logs {
-        let bytes = fs::read(path)?;
+    let effective_logs: Vec<PathBuf> = if logs.is_empty() {
+        let discovered = discover_default_amnezia_logs();
+        if discovered.is_empty() {
+            return Err(AppError::LogAnalyze(
+                "Файлы логов AmneziaVPN не найдены в стандартных каталогах (логирование в клиенте выключено: saveLogs=false). Включите ведение логов в настройках AmneziaVPN или передайте путь к .log файлу явно."
+                    .to_string(),
+            ));
+        }
+        discovered
+    } else {
+        logs.to_vec()
+    };
+
+    let mut all_text = Vec::with_capacity(effective_logs.len());
+    for path in &effective_logs {
+        let bytes = fs::read(path).map_err(|e| {
+            AppError::LogAnalyze(format!("не удалось прочитать лог {}: {e}", path.display()))
+        })?;
         all_text.push(String::from_utf8_lossy(&bytes).into_owned());
     }
     let all_lines: Vec<&str> = all_text
@@ -539,14 +618,16 @@ pub fn run_analyze_log(
         }
         let Some(max_start) = starts.into_iter().max() else {
             return Err(AppError::LogAnalyze(
-                "No connection start in these logs".to_string(),
+                "В указанных логах не найдено ни одной попытки подключения (Trying to connect to VPN)".to_string(),
             ));
         };
         since = Some(max_start);
     }
 
     let state = if let Some(sp) = state_path {
-        let raw = fs::read_to_string(sp)?;
+        let raw = fs::read_to_string(sp).map_err(|e| {
+            AppError::LogAnalyze(format!("не удалось прочитать state {}: {e}", sp.display()))
+        })?;
         Some(serde_json::from_str::<serde_json::Value>(strip_utf8_bom(
             &raw,
         ))?)
@@ -554,8 +635,12 @@ pub fn run_analyze_log(
         None
     };
 
-    if attempts {
+    if let Some(limit) = attempts {
         let mut reports = analyze_attempts(all_lines, since);
+        if limit > 0 && reports.len() > limit {
+            let drop_count = reports.len() - limit;
+            reports.drain(0..drop_count);
+        }
         if let Some(ref st) = state {
             for r in &mut reports {
                 r.plan_comparison = Some(compare_state(r, st));

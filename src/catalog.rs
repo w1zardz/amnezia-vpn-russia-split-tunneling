@@ -1014,6 +1014,11 @@ pub fn load_asn_expand(path: &Path) -> Result<BTreeMap<u32, String>> {
                 "AS{asn} в deny-листе, разворачивать нельзя"
             )));
         }
+        if SHARED_HOSTING_ASN.contains(&asn) {
+            return Err(AppError::Refresh(format!(
+                "AS{asn} относится к shared-хостингу, разворачивать целиком нельзя"
+            )));
+        }
         out.insert(asn, reason.to_string());
     }
     Ok(out)

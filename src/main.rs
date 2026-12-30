@@ -390,7 +390,8 @@ fn run_platform_startup(action: StartupCommand) -> Result<()> {
             StartupCommand::Install {
                 apply_routes_now,
                 keep_clients_open,
-            } => run_fast_startup_install(apply_routes_now, keep_clients_open),
+                disable_app_split,
+            } => run_fast_startup_install(apply_routes_now, keep_clients_open, disable_app_split),
             StartupCommand::Uninstall => run_fast_startup_uninstall(),
             StartupCommand::Run {
                 amnezia_exe,

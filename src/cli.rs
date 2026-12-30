@@ -274,14 +274,15 @@ pub enum Commands {
 
     /// Разобрать клиентские логи AmneziaVPN (тайминги подключения, ошибки маршрутов, сверка со status.json)
     AnalyzeLog {
-        #[arg(required = true)]
+        /// Пути к файлам логов (если не указаны — ищутся стандартные логи AmneziaVPN и службы)
         logs: Vec<PathBuf>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
         latest_connection: bool,
-        #[arg(long)]
-        attempts: bool,
+        /// Разбить журнал по отдельным попыткам подключения (опционально: показать последние N попыток)
+        #[arg(long, num_args = 0..=1, default_missing_value = "0")]
+        attempts: Option<usize>,
         #[arg(long)]
         state: Option<PathBuf>,
     },
@@ -359,6 +360,9 @@ pub enum StartupCommand {
         apply_routes_now: bool,
         #[arg(long, visible_alias = "keep-codex-open")]
         keep_clients_open: bool,
+        /// Явно отключить appsSplitTunnelingEnabled (обход зависания mullvad-split-tunnel.sys / Issue #1996)
+        #[arg(long)]
+        disable_app_split: bool,
     },
     /// Удалить задачу быстрого автозапуска AmneziaVPN-FastAutostart
     Uninstall,

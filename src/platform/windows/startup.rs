@@ -381,7 +381,9 @@ pub fn run_fast_startup(
             state_dir: Some(state_dir.clone()),
             ..Default::default()
         };
-        let _ = run_sync(&backend, &apply_opts);
+        if let Err(err) = run_sync(&backend, &apply_opts) {
+            eprintln!("ПРЕДУПРЕЖДЕНИЕ: не удалось применить отложенный список при старте: {err}");
+        }
     }
 
     if dry_run {
@@ -413,7 +415,55 @@ pub fn run_fast_startup(
     Ok(())
 }
 
-pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool) -> Result<()> {
+pub(crate) fn register_fast_startup_task_xml(
+    user_name: &str,
+    installed_exe: &Path,
+    install_dir: &Path,
+) -> Result<()> {
+    let user_escaped = super::xml_escape(user_name);
+    let exe_escaped = super::xml_escape(&installed_exe.to_string_lossy());
+    let dir_escaped = super::xml_escape(&install_dir.to_string_lossy());
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+           <Triggers>\n\
+             <LogonTrigger>\n\
+               <Enabled>true</Enabled>\n\
+               <UserId>{user_escaped}</UserId>\n\
+             </LogonTrigger>\n\
+           </Triggers>\n\
+           <Principals>\n\
+             <Principal id=\"Author\">\n\
+               <UserId>{user_escaped}</UserId>\n\
+               <LogonType>InteractiveToken</LogonType>\n\
+               <RunLevel>LeastPrivilege</RunLevel>\n\
+             </Principal>\n\
+           </Principals>\n\
+           <Settings>\n\
+             <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+             <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+             <StartWhenAvailable>true</StartWhenAvailable>\n\
+             <Priority>4</Priority>\n\
+             <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\n\
+           </Settings>\n\
+           <Actions Context=\"Author\">\n\
+             <Exec>\n\
+               <Command>{exe_escaped}</Command>\n\
+               <Arguments>startup run</Arguments>\n\
+               <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
+             </Exec>\n\
+           </Actions>\n\
+         </Task>"
+    );
+    register_scheduled_task_xml(FAST_TASK_NAME, &xml)
+}
+
+pub fn run_fast_startup_install(
+    apply_routes_now: bool,
+    keep_clients_open: bool,
+    disable_app_split: bool,
+) -> Result<()> {
     ensure_elevated(
         "Для настройки системных параметров быстрого старта нужны права администратора.",
     )?;
@@ -473,7 +523,9 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
         .args(["config", "AmneziaVPNSplitTunnel", "start=", "demand"])
         .output();
 
-    let conf_subkey = to_wide("Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf");
+    let conf_subkey_str = "Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf";
+    let (apps_split_active, has_app_entries, _, _) = super::inspect_conf_flags(conf_subkey_str);
+    let conf_subkey = to_wide(conf_subkey_str);
     let mut conf_key: HKEY = ptr::null_mut();
     if unsafe {
         RegCreateKeyExW(
@@ -489,11 +541,11 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
         )
     } == ERROR_SUCCESS
     {
-        for (k, v) in [
-            ("appsSplitTunnelingEnabled", "false"),
-            ("sitesSplitTunnelingEnabled", "true"),
-            ("saveLogs", "false"),
-        ] {
+        let mut pairs = vec![("sitesSplitTunnelingEnabled", "true")];
+        if disable_app_split {
+            pairs.push(("appsSplitTunnelingEnabled", "false"));
+        }
+        for (k, v) in pairs {
             let kw = to_wide(k);
             let vw = to_wide(v);
             let _ = unsafe {
@@ -520,6 +572,16 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
             )
         };
         unsafe { RegCloseKey(conf_key) };
+    }
+    if !disable_app_split && apps_split_active {
+        println!(
+            "ВНИМАНИЕ: appsSplitTunnelingEnabled сохранён включённым (исключения приложений: {}). При зависаниях драйвера mullvad-split-tunnel.sys (Issue #1996) добавьте --disable-app-split.",
+            if has_app_entries {
+                "есть"
+            } else {
+                "пусто"
+            }
+        );
     }
 
     println!("[3/5] Установка AmneziaRouteSync и обновление расписания на ежедневное 07:30...");
@@ -558,46 +620,10 @@ pub fn run_fast_startup_install(apply_routes_now: bool, keep_clients_open: bool)
     let backend = WindowsBackend::new();
     let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
     let installed_exe = install_dir.join("amnezia-route-sync.exe");
-    let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
 
     let (user_name, _) = current_user_name_and_sid()?;
-    let user_escaped = super::xml_escape(&user_name);
-    let exe_escaped = super::xml_escape(&installed_exe.to_string_lossy());
-    let dir_escaped = super::xml_escape(&install_dir.to_string_lossy());
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
-         <Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
-           <Triggers>\n\
-             <LogonTrigger>\n\
-               <Enabled>true</Enabled>\n\
-               <UserId>{user_escaped}</UserId>\n\
-             </LogonTrigger>\n\
-           </Triggers>\n\
-           <Principals>\n\
-             <Principal id=\"Author\">\n\
-               <UserId>{user_escaped}</UserId>\n\
-               <LogonType>InteractiveToken</LogonType>\n\
-               <RunLevel>LeastPrivilege</RunLevel>\n\
-             </Principal>\n\
-           </Principals>\n\
-           <Settings>\n\
-             <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
-             <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
-             <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
-             <StartWhenAvailable>true</StartWhenAvailable>\n\
-             <Priority>4</Priority>\n\
-             <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>\n\
-           </Settings>\n\
-           <Actions Context=\"Author\">\n\
-             <Exec>\n\
-               <Command>{exe_escaped}</Command>\n\
-               <Arguments>startup run</Arguments>\n\
-               <WorkingDirectory>{dir_escaped}</WorkingDirectory>\n\
-             </Exec>\n\
-           </Actions>\n\
-         </Task>"
-    );
-    register_scheduled_task_xml(FAST_TASK_NAME, &xml)?;
+    register_fast_startup_task_xml(&user_name, &installed_exe, &install_dir)?;
+    let _ = fs::remove_file(install_dir.join("start-amnezia-fast.ps1"));
 
     println!("[5/5] Готово: быстрый старт сети и AmneziaVPN настроен.");
     Ok(())

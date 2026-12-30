@@ -1369,6 +1369,14 @@ fn privacy_scanner_catches_synthetic_leaks() {
 
     // Clean directory passes
     fs::write(tmp.path().join("clean.md"), "# Public documentation\n").unwrap();
-    // Copy reviewed binary hashes check is skipped only when files exist? Wait: REVIEWED_BINARY_FILES checks only files found while walking dir!
     run_privacy_scan(tmp.path()).unwrap();
+
+    // Shared-hosting ASNs (e.g. REG.RU 197695, Selectel 49505) must be rejected by load_asn_expand
+    let bad_expand = tmp.path().join("bad-asn-expand.json");
+    fs::write(
+        &bad_expand,
+        r#"{"version": 1, "asn": {"197695": "REG.RU shared hosting"}}"#,
+    )
+    .unwrap();
+    assert!(catalog::load_asn_expand(&bad_expand).is_err());
 }
