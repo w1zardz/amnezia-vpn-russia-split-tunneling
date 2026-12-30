@@ -85,7 +85,7 @@ use crate::util::{atomic_write_executable, atomic_write_private, json_bytes, str
 const DEFAULT_AMNEZIA_REG_ROOT: &str = "Software\\AmneziaVPN.ORG\\AmneziaVPN";
 const ROUTING_VALUE_NAMES: [&str; 3] = ["ExceptSites", "routeMode", "sitesSplitTunnelingEnabled"];
 const DAEMON_SERVICE_NAME: &str = "AmneziaVPN-service";
-const TUNNEL_SERVICE_NAME: &str = "AmneziaWG Tunnel$AmneziaVPN";
+const TUNNEL_SERVICE_NAME: &str = "AmneziaWGTunnel$AmneziaVPN";
 const AMNEZIA_PIPE_NAME: &str = "\\\\.\\pipe\\amneziavpn";
 const CLIENT_DESCENDANTS_FILE: &str = "privacy-client-descendants.json";
 const SMB_STATE_FILE: &str = "smb-multichannel.json";
@@ -567,10 +567,7 @@ fn query_amnezia_pipe(json_line: &str, timeout_ms: u32) -> Option<serde_json::Va
     rx.recv_timeout(hard_cap).ok().flatten()
 }
 
-fn test_daemon_handshake() -> bool {
-    let Some(val) = query_amnezia_pipe(r#"{"type":"status"}"#, 500) else {
-        return false;
-    };
+fn daemon_has_handshake(val: &serde_json::Value) -> bool {
     val.get("type").and_then(|v| v.as_str()) == Some("status")
         && val.get("connected").and_then(|v| v.as_bool()) == Some(true)
         && val
@@ -710,6 +707,10 @@ fn query_process_command_line(pid: u32) -> Option<String> {
 }
 
 fn snapshot_win_processes() -> Vec<WinProcRow> {
+    snapshot_matching_processes(|_| true)
+}
+
+fn snapshot_matching_processes(matches: impl Fn(&str) -> bool) -> Vec<WinProcRow> {
     let mut rows = Vec::new();
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap == INVALID_HANDLE_VALUE {
@@ -717,11 +718,12 @@ fn snapshot_win_processes() -> Vec<WinProcRow> {
     }
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
+    let mut available = unsafe { Process32FirstW(snap, &mut entry) };
+    while available != 0 {
+        let exe_name = from_wide(&entry.szExeFile);
+        if matches(&exe_name) {
             let pid = entry.th32ProcessID;
             let ppid = entry.th32ParentProcessID;
-            let exe_name = from_wide(&entry.szExeFile);
             let session_id = process_session_id(pid).unwrap_or(u32::MAX);
             let (exe_path, created_iso) = query_process_details(pid);
             rows.push(WinProcRow {
@@ -732,10 +734,8 @@ fn snapshot_win_processes() -> Vec<WinProcRow> {
                 exe_path,
                 created_iso,
             });
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
         }
+        available = unsafe { Process32NextW(snap, &mut entry) };
     }
     unsafe { CloseHandle(snap) };
     rows
@@ -743,9 +743,9 @@ fn snapshot_win_processes() -> Vec<WinProcRow> {
 
 fn gui_pids_in_current_session() -> Vec<(u32, Option<PathBuf>)> {
     let my_session = current_session_id();
-    snapshot_win_processes()
+    snapshot_matching_processes(|name| name.eq_ignore_ascii_case("AmneziaVPN.exe"))
         .into_iter()
-        .filter(|p| p.session_id == my_session && p.exe_name.eq_ignore_ascii_case("AmneziaVPN.exe"))
+        .filter(|p| p.session_id == my_session)
         .map(|p| (p.pid, p.exe_path))
         .collect()
 }
@@ -806,20 +806,18 @@ fn is_amnezia_userspace_tunnel_running() -> bool {
             .trim_end_matches('\\')
             .to_ascii_lowercase()
     );
-    for p in snapshot_win_processes() {
-        let low_name = p.exe_name.to_ascii_lowercase();
-        if matches!(
-            low_name.as_str(),
-            "openvpn.exe" | "xray.exe" | "ss-local.exe"
-        ) {
-            if let Some(ref path) = p.exe_path {
-                if path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with(&prefix)
-                {
-                    return true;
-                }
+    for p in snapshot_matching_processes(|name| {
+        ["openvpn.exe", "xray.exe", "ss-local.exe"]
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+    }) {
+        if let Some(ref path) = p.exe_path {
+            if path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+            {
+                return true;
             }
         }
     }
@@ -832,11 +830,48 @@ fn is_tunnel_running() -> bool {
         || is_amnezia_userspace_tunnel_running()
 }
 
-fn is_tunnel_ready() -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TunnelReadiness {
+    Waiting,
+    WireGuardHandshake,
+    WireGuardTraffic,
+    OtherTunnel,
+}
+
+fn tunnel_readiness() -> TunnelReadiness {
     if let Some((state, _)) = query_service_state(TUNNEL_SERVICE_NAME) {
-        return state == SERVICE_RUNNING && is_vpn_adapter_up() && test_daemon_handshake();
+        if state == SERVICE_RUNNING && is_vpn_adapter_up() {
+            if let Some(val) = query_amnezia_pipe(r#"{"type":"status"}"#, 500) {
+                return wireguard_readiness(&val);
+            }
+        }
+        return TunnelReadiness::Waiting;
     }
-    is_vpn_adapter_up() || is_amnezia_userspace_tunnel_running()
+    if is_vpn_adapter_up() || is_amnezia_userspace_tunnel_running() {
+        TunnelReadiness::OtherTunnel
+    } else {
+        TunnelReadiness::Waiting
+    }
+}
+
+fn wireguard_readiness(status: &serde_json::Value) -> TunnelReadiness {
+    if !daemon_has_handshake(status) {
+        TunnelReadiness::Waiting
+    } else if status
+        .get("rxBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_default()
+        > 0
+    {
+        TunnelReadiness::WireGuardTraffic
+    } else {
+        TunnelReadiness::WireGuardHandshake
+    }
+}
+
+fn is_tunnel_ready() -> bool {
+    tunnel_readiness() != TunnelReadiness::Waiting
 }
 
 pub fn find_amnezia_exe() -> Result<PathBuf> {
@@ -1414,6 +1449,40 @@ impl WindowsBackend {
                 server_index: 0,
             }),
         }
+    }
+
+    fn auto_connect_enabled(&self) -> bool {
+        let mut auto_connect = false;
+        let conf_w = to_wide(&self.conf_subkey());
+        let mut conf_hk: HKEY = ptr::null_mut();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                conf_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut conf_hk,
+            )
+        } == ERROR_SUCCESS
+        {
+            if let Some((vt, raw)) = reg_read_raw_value(conf_hk, "autoConnect") {
+                auto_connect = match vt {
+                    REG_SZ | REG_EXPAND_SZ => matches!(
+                        decode_reg_sz_bytes(&raw)
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "true" | "1"
+                    ),
+                    REG_DWORD if raw.len() == 4 => {
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0
+                    }
+                    _ => false,
+                };
+            }
+            unsafe { RegCloseKey(conf_hk) };
+        }
+        auto_connect
     }
 
     fn conf_subkey(&self) -> String {
@@ -2145,31 +2214,7 @@ impl PlatformBackend for WindowsBackend {
             return Ok(s);
         }
 
-        let mut auto_connect = false;
-        let conf_w = to_wide(&self.conf_subkey());
-        let mut conf_hk: HKEY = ptr::null_mut();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                conf_w.as_ptr(),
-                0,
-                KEY_READ,
-                &mut conf_hk,
-            )
-        } == ERROR_SUCCESS
-        {
-            if let Some((vt, raw)) = reg_read_raw_value(conf_hk, "autoConnect") {
-                auto_connect = match vt {
-                    REG_SZ | REG_EXPAND_SZ => decode_reg_sz_bytes(&raw).trim() == "true",
-                    REG_DWORD if raw.len() == 4 => {
-                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0
-                    }
-                    _ => false,
-                };
-            }
-            unsafe { RegCloseKey(conf_hk) };
-        }
-
+        let auto_connect = self.auto_connect_enabled();
         let mut selected_index = server_index_override;
         if selected_index < 0 {
             let srv_w = to_wide(&self.servers_subkey());
@@ -2997,7 +3042,7 @@ pub fn run_install(sync_opts: &SyncOptions, daily_fast_schedule: bool) -> Result
     if fast_owned_by_user {
         let fast_enabled = existing_fast_xml.as_deref().is_none_or(|x| {
             let low = x.to_ascii_lowercase();
-            !(low.contains("<enabled>false</enabled>") && !low.contains("<enabled>true</enabled>"))
+            !low.contains("<enabled>false</enabled>") || low.contains("<enabled>true</enabled>")
         });
         startup::register_fast_startup_task_xml_with_opts(
             &user_name,

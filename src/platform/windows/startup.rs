@@ -1,7 +1,7 @@
 use std::fs;
 use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::ptr;
 use std::thread;
@@ -24,7 +24,11 @@ use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
     REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
 };
+use windows_sys::Win32::System::Threading::{
+    ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, SetPriorityClass,
+};
 
+use super::{TunnelReadiness, tunnel_readiness};
 use crate::error::{AppError, Result};
 use crate::platform::common::wired_beats_optional_competitors;
 use crate::platform::windows::{
@@ -33,11 +37,105 @@ use crate::platform::windows::{
     is_service_running, reg_read_raw_value, register_scheduled_task_xml, run_install,
     scheduled_task_exists, stop_scheduled_task, to_wide,
 };
-use crate::sync::{SyncOptions, run_sync};
+use crate::sync::{PlatformBackend, SyncOptions, remove_file_if_exists, run_sync};
 use crate::util::{atomic_write_private, json_bytes, strip_utf8_bom};
 
 pub(crate) const FAST_TASK_NAME: &str = "AmneziaVPN-FastAutostart";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DISABLE_APP_SPLIT_PENDING: &str = "disable-app-split.pending";
+
+// Compete with other logon tasks only until the GUI launches. Do not change
+// the priority of the VPN, any other process or the user's task scheduler.
+struct LaunchPriority(u32);
+
+impl LaunchPriority {
+    fn raise() -> Self {
+        let process = unsafe { GetCurrentProcess() };
+        let previous = unsafe { GetPriorityClass(process) };
+        if previous != 0 && unsafe { SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) } != 0 {
+            Self(previous)
+        } else {
+            Self(0)
+        }
+    }
+}
+
+impl Drop for LaunchPriority {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { SetPriorityClass(GetCurrentProcess(), self.0) };
+        }
+    }
+}
+
+// Only the local installation may opt in, never a custom route source or --state-dir.
+pub fn request_disable_app_split() -> Result<()> {
+    let backend = WindowsBackend::new();
+    let pending = backend.default_state_dir().join(DISABLE_APP_SPLIT_PENDING);
+    atomic_write_private(&pending, b"1\n")?;
+    if apply_pending_app_split(&backend, &pending)? {
+        println!("Исключения программ выключены. Список сохранён.");
+    } else {
+        println!(
+            "Amnezia активна. Исключения программ отключатся при следующем startup run до открытия AmneziaVPN."
+        );
+    }
+    Ok(())
+}
+
+fn apply_pending_app_split(backend: &WindowsBackend, pending: &Path) -> Result<bool> {
+    if !pending.is_file() {
+        return Ok(false);
+    }
+    if fs::read(pending)? != b"1\n" {
+        return Err(AppError::Update(
+            "Недопустимый запрос отключения исключений программ.".into(),
+        ));
+    }
+    let session = backend.inspect_session(-1)?;
+    if session.gui_running || session.connected {
+        return Ok(false);
+    }
+    let conf = to_wide(&backend.conf_subkey());
+    let mut key: HKEY = ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            conf.as_ptr(),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(AppError::Update(format!(
+            "Не удалось открыть настройки AmneziaVPN ({rc})."
+        )));
+    }
+    let name = "appsSplitTunnelingEnabled";
+    let value = to_wide("false");
+    let rc = unsafe {
+        RegSetValueExW(
+            key,
+            to_wide(name).as_ptr(),
+            0,
+            REG_SZ,
+            value.as_ptr().cast(),
+            (value.len() * 2) as u32,
+        )
+    };
+    let verified = rc == ERROR_SUCCESS
+        && reg_read_raw_value(key, name)
+            .is_some_and(|(kind, bytes)| kind == REG_SZ && decode_reg_sz_bytes(&bytes) == "false");
+    unsafe { RegCloseKey(key) };
+    if !verified {
+        return Err(AppError::Update(format!(
+            "Не удалось подтвердить отключение исключений программ ({rc})."
+        )));
+    }
+    remove_file_if_exists(pending)?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BootNetworkState {
@@ -308,10 +406,21 @@ pub fn run_fast_startup(
     wired_grace_seconds: u64,
     dry_run: bool,
 ) -> Result<()> {
-    if is_amnezia_gui_running_in_current_session() {
-        if dry_run {
-            println!("AmneziaVPN is already running in this session.");
-        }
+    let started_at = Instant::now();
+    if max_wait_seconds > 600 {
+        return Err(AppError::Update(
+            "--max-wait-seconds не должен превышать 600 с.".to_string(),
+        ));
+    }
+    let priority = (!dry_run).then(LaunchPriority::raise);
+    let backend = WindowsBackend::new();
+    let install_dir = backend.default_state_dir();
+    let pending = install_dir.join(DISABLE_APP_SPLIT_PENDING);
+    let state_dir = state_dir_override.unwrap_or(&install_dir);
+    let deferred_path = state_dir.join("deferred-update.json");
+    let journal_path = state_dir.join(backend.journal_filename());
+    let gui_running = is_amnezia_gui_running_in_current_session();
+    if gui_running && !dry_run {
         return Ok(());
     }
 
@@ -326,42 +435,48 @@ pub fn run_fast_startup(
         )));
     }
 
-    let backend = WindowsBackend::new();
-    let state_dir = state_dir_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::sync::PlatformBackend::default_state_dir(&backend));
-
-    if max_wait_seconds > 600 {
-        return Err(AppError::Update(
-            "--max-wait-seconds не должен превышать 600 с.".to_string(),
-        ));
+    // Only local work here. Use the time Windows spends bringing up DHCP.
+    if !dry_run {
+        if let Err(err) = apply_pending_app_split(&backend, &pending) {
+            eprintln!("Не удалось отключить исключения программ: {err}");
+        }
+        if deferred_path.is_file() || journal_path.is_file() {
+            let apply_opts = SyncOptions {
+                apply_deferred: true,
+                state_dir: Some(state_dir.to_path_buf()),
+                ..Default::default()
+            };
+            if let Err(err) = run_sync(&backend, &apply_opts) {
+                eprintln!(
+                    "Не удалось применить отложенный список или восстановить транзакцию: {err}"
+                );
+            }
+        }
     }
-    let started_at = Instant::now();
-    let bounded_wait = max_wait_seconds.min(600);
-    let deadline = started_at
-        .checked_add(Duration::from_secs(bounded_wait))
-        .unwrap_or(started_at);
-    let wired_grace = started_at
-        .checked_add(Duration::from_secs(wired_grace_seconds.min(bounded_wait)))
-        .unwrap_or(deadline);
 
+    let deadline = started_at + Duration::from_secs(max_wait_seconds);
+    let wired_grace = started_at + Duration::from_secs(wired_grace_seconds.min(max_wait_seconds));
     let mut net_state;
     loop {
-        let daemon_ok = is_service_running("AmneziaVPN-service");
-        net_state = inspect_boot_network_state()?;
-        if daemon_ok && net_state.wired_ready {
+        let daemon_ok = is_service_running(super::DAEMON_SERVICE_NAME);
+        net_state = match inspect_boot_network_state() {
+            Ok(state) => state,
+            Err(err) if dry_run => return Err(err),
+            // A transient IP Helper error must not suppress the only logon launch.
+            Err(_) => BootNetworkState::default(),
+        };
+        if gui_running || Instant::now() >= deadline {
             break;
         }
         if daemon_ok
             && net_state.any_physical_ready
-            && (!net_state.wired_adapter_present || Instant::now() >= wired_grace)
+            && (net_state.wired_ready
+                || !net_state.wired_adapter_present
+                || Instant::now() >= wired_grace)
         {
             break;
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(100));
     }
 
     if net_state.priority_conflict && !net_state.wired_indices.is_empty() {
@@ -385,51 +500,111 @@ pub fn run_fast_startup(
         }
     }
 
-    let deferred_path = state_dir.join("deferred-update.json");
-    let journal_path = state_dir.join(crate::sync::PlatformBackend::journal_filename(&backend));
-    if (deferred_path.is_file() || journal_path.is_file()) && !dry_run {
-        let apply_opts = SyncOptions {
-            apply_deferred: true,
-            state_dir: Some(state_dir.clone()),
-            ..Default::default()
-        };
-        if let Err(err) = run_sync(&backend, &apply_opts) {
-            eprintln!(
-                "ПРЕДУПРЕЖДЕНИЕ: не удалось применить отложенный список или recovery при старте: {err}"
-            );
-        }
-        if is_amnezia_gui_running_in_current_session() {
-            return Ok(());
-        }
-    }
-
+    let auto_connect = backend.auto_connect_enabled();
+    let apps_split_enabled = super::inspect_conf_flags(&backend.conf_subkey()).0;
+    let gui_running = is_amnezia_gui_running_in_current_session();
     if dry_run {
-        #[derive(Serialize)]
-        struct DryRunReport {
-            daemon_running: bool,
-            network: BootNetworkState,
-            deferred_pending: bool,
-            amnezia_exe: String,
-        }
-        let report = DryRunReport {
-            daemon_running: is_service_running("AmneziaVPN-service"),
-            network: net_state,
-            deferred_pending: deferred_path.is_file(),
-            amnezia_exe: exe_path.to_string_lossy().into_owned(),
-        };
+        let report = serde_json::json!({
+            "daemon_running": is_service_running(super::DAEMON_SERVICE_NAME),
+            "gui_running": gui_running,
+            "auto_connect": auto_connect,
+            "tunnel": tunnel_readiness(),
+            "network": net_state,
+            "deferred_pending": deferred_path.is_file(),
+            "apps_split_enabled": apps_split_enabled,
+            "disable_app_split_pending": pending.is_file(),
+            "amnezia_exe": exe_path,
+        });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-
+    // A manual launch while waiting for DHCP must win.
+    if gui_running {
+        return Ok(());
+    }
     let mut cmd = Command::new(&exe_path);
     cmd.arg("--autostart");
     if let Some(parent) = exe_path.parent() {
         cmd.current_dir(parent);
     }
     cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map_err(|e| AppError::Update(format!("Не удалось запустить AmneziaVPN.exe: {e}")))?;
-    Ok(())
+    let launch_ms = started_at.elapsed().as_millis();
+    let mut attempts = 0u8;
+    let mut tunnel = TunnelReadiness::Waiting;
+    drop(priority);
+    let result = launch_and_check(&mut cmd, auto_connect, &mut attempts, &mut tunnel);
+    // Keep only the last launch. No command lines, server addresses or raw daemon messages.
+    let report = serde_json::json!({
+        "at": chrono::Utc::now().to_rfc3339(),
+        "launch_ms": launch_ms,
+        "elapsed_ms": started_at.elapsed().as_millis(),
+        "attempts": attempts,
+        "auto_connect": auto_connect,
+        "apps_split_enabled": apps_split_enabled,
+        "disable_app_split_pending": pending.is_file(),
+        "tunnel": tunnel,
+        "ok": result.is_ok(),
+    });
+    if let Err(err) = atomic_write_private(
+        &install_dir.join("startup-status.json"),
+        &json_bytes(&report)?,
+    ) {
+        eprintln!("Не удалось сохранить результат автозапуска: {err}");
+    }
+    result
+}
+
+fn launch_and_check(
+    cmd: &mut Command,
+    auto_connect: bool,
+    attempts: &mut u8,
+    tunnel: &mut TunnelReadiness,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        *attempts += 1;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AppError::Update(format!("Не удалось запустить AmneziaVPN.exe: {e}")))?;
+        if !auto_connect {
+            return Ok(());
+        }
+        let launched = Instant::now();
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                if is_amnezia_gui_running_in_current_session() {
+                    // Single-instance handoff to an existing GUI.
+                } else if !exit.success()
+                    && *attempts == 1
+                    && launched.elapsed() < Duration::from_secs(10)
+                    && !super::is_tunnel_running()
+                {
+                    thread::sleep(Duration::from_secs(1));
+                    if !is_amnezia_gui_running_in_current_session() && !super::is_tunnel_running() {
+                        break;
+                    }
+                } else {
+                    return Err(AppError::Update(format!(
+                        "AmneziaVPN завершилась до подключения ({exit})."
+                    )));
+                }
+            }
+            *tunnel = tunnel_readiness();
+            if matches!(
+                tunnel,
+                TunnelReadiness::WireGuardTraffic | TunnelReadiness::OtherTunnel
+            ) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(AppError::Update(
+                    "За 60 с автоподключение не подтверждено. AmneziaVPN оставлена открытой."
+                        .into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -560,41 +735,8 @@ pub fn run_fast_startup_install(
 
     let conf_subkey_str = "Software\\AmneziaVPN.ORG\\AmneziaVPN\\Conf";
     let (apps_split_active, has_app_entries, _, _) = super::inspect_conf_flags(conf_subkey_str);
-    if disable_app_split && !is_amnezia_gui_running_in_current_session() {
-        let conf_subkey = to_wide(conf_subkey_str);
-        let mut conf_key: HKEY = ptr::null_mut();
-        if unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                conf_subkey.as_ptr(),
-                0,
-                ptr::null(),
-                0,
-                KEY_SET_VALUE,
-                ptr::null(),
-                &mut conf_key,
-                ptr::null_mut(),
-            )
-        } == ERROR_SUCCESS
-        {
-            let kw = to_wide("appsSplitTunnelingEnabled");
-            let vw = to_wide("false");
-            let _ = unsafe {
-                RegSetValueExW(
-                    conf_key,
-                    kw.as_ptr(),
-                    0,
-                    REG_SZ,
-                    vw.as_ptr().cast::<u8>(),
-                    (vw.len() * 2) as u32,
-                )
-            };
-            unsafe { RegCloseKey(conf_key) };
-        }
-    } else if disable_app_split {
-        eprintln!(
-            "ПРЕДУПРЕЖДЕНИЕ: AmneziaVPN сейчас запущена — закройте GUI перед сбросом appsSplitTunnelingEnabled, иначе QSettings перезапишет значение при выходе."
-        );
+    if disable_app_split {
+        request_disable_app_split()?;
     }
     if !disable_app_split && apps_split_active {
         println!(
@@ -695,6 +837,7 @@ pub(crate) fn cleanup_fast_startup_task_and_restore_autostart() -> Result<()> {
     let backend = WindowsBackend::new();
     let install_dir = crate::sync::PlatformBackend::default_state_dir(&backend);
     let autostart_backup_path = install_dir.join("autostart-backup.json");
+    remove_file_if_exists(&install_dir.join(DISABLE_APP_SPLIT_PENDING))?;
     let saved_run_cmd: Option<Option<String>> = fs::read_to_string(&autostart_backup_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(strip_utf8_bom(&s)).ok())
@@ -801,4 +944,115 @@ pub fn run_fast_startup_uninstall() -> Result<()> {
     cleanup_fast_startup_task_and_restore_autostart()?;
     println!("Задача {FAST_TASK_NAME} удалена.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{TUNNEL_SERVICE_NAME, wireguard_readiness};
+    use super::*;
+    use windows_sys::Win32::System::Registry::RegDeleteTreeW;
+
+    #[test]
+    fn wireguard_needs_a_connected_status_with_a_handshake_before_counting_traffic() {
+        assert_eq!(TUNNEL_SERVICE_NAME, "AmneziaWGTunnel$AmneziaVPN");
+        let mut status =
+            serde_json::json!({"type":"status", "connected":false, "date":"now", "rxBytes":42});
+        assert_eq!(wireguard_readiness(&status), TunnelReadiness::Waiting);
+        status["connected"] = true.into();
+        status["date"] = " ".into();
+        assert_eq!(wireguard_readiness(&status), TunnelReadiness::Waiting);
+        status["date"] = "now".into();
+        status["rxBytes"] = 0.into();
+        assert_eq!(
+            wireguard_readiness(&status),
+            TunnelReadiness::WireGuardHandshake
+        );
+        status["rxBytes"] = 1.into();
+        assert_eq!(
+            wireguard_readiness(&status),
+            TunnelReadiness::WireGuardTraffic
+        );
+        status["type"] = "disconnected".into();
+        assert_eq!(wireguard_readiness(&status), TunnelReadiness::Waiting);
+    }
+
+    #[test]
+    fn app_split_change_is_explicit_deferred_and_one_shot() {
+        struct TestKey(String, HKEY);
+        impl Drop for TestKey {
+            fn drop(&mut self) {
+                unsafe {
+                    RegCloseKey(self.1);
+                    RegDeleteTreeW(HKEY_CURRENT_USER, to_wide(&self.0).as_ptr());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join(DISABLE_APP_SPLIT_PENDING);
+        let root = format!(
+            r"Software\AmneziaRouteSyncTest-Startup-{}",
+            std::process::id()
+        );
+        let mut backend = WindowsBackend::with_test_root(&root, "5.1.1.10");
+        let mut key = ptr::null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                to_wide(&backend.conf_subkey()).as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_READ | KEY_SET_VALUE,
+                ptr::null(),
+                &mut key,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS);
+        let _cleanup = TestKey(root, key);
+        let set = |name: &str, value: &str| {
+            let bytes = to_wide(value);
+            let rc = unsafe {
+                RegSetValueExW(
+                    key,
+                    to_wide(name).as_ptr(),
+                    0,
+                    REG_SZ,
+                    bytes.as_ptr().cast(),
+                    (bytes.len() * 2) as u32,
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS);
+        };
+        let get = |name: &str| decode_reg_sz_bytes(&reg_read_raw_value(key, name).unwrap().1);
+        let flag = "appsSplitTunnelingEnabled";
+        set(flag, "true");
+        set("ExceptApps", "preserve");
+        set("killSwitchEnabled", "true");
+        set("sitesSplitTunnelingEnabled", "true");
+        assert!(!apply_pending_app_split(&backend, &pending).unwrap());
+        fs::write(&pending, b"invalid").unwrap();
+        assert!(apply_pending_app_split(&backend, &pending).is_err());
+        fs::write(&pending, b"1\n").unwrap();
+        for (gui_running, connected) in [(true, false), (false, true), (true, true)] {
+            let session = backend.mock_session.as_mut().unwrap();
+            session.gui_running = gui_running;
+            session.connected = connected;
+            assert!(!apply_pending_app_split(&backend, &pending).unwrap());
+            assert!(pending.is_file());
+            assert_eq!(get(flag), "true");
+        }
+        let session = backend.mock_session.as_mut().unwrap();
+        session.gui_running = false;
+        session.connected = false;
+        assert!(apply_pending_app_split(&backend, &pending).unwrap());
+        assert_eq!(get(flag), "false");
+        assert_eq!(get("ExceptApps"), "preserve");
+        assert_eq!(get("killSwitchEnabled"), "true");
+        assert_eq!(get("sitesSplitTunnelingEnabled"), "true");
+        assert!(!pending.exists());
+        set(flag, "true");
+        assert!(!apply_pending_app_split(&backend, &pending).unwrap());
+        assert_eq!(get(flag), "true");
+    }
 }

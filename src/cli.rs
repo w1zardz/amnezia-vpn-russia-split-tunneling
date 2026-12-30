@@ -370,7 +370,9 @@ pub enum StartupCommand {
     },
     /// Удалить задачу быстрого автозапуска AmneziaVPN-FastAutostart
     Uninstall,
-    /// Выполнить ожидание готовности физического адаптера, применить отложенный список и запустить AmneziaVPN
+    /// Отключить исключения программ, сохранив список. При активной Amnezia отложить до startup run
+    DisableAppSplit,
+    /// Применить отложенные изменения, запустить AmneziaVPN и проверить автоподключение
     Run {
         #[arg(long)]
         amnezia_exe: Option<PathBuf>,
