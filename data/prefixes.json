@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "source": "Team Cymru bulk whois + RIPEstat announced-prefixes",
-  "prefix_count": 2206,
+  "prefix_count": 2230,
   "external_count": 0,
   "external_domains": 0,
   "resolved_domains": 2084,
-  "catalog_domains": 2201,
+  "catalog_domains": 2203,
   "prefixes": {
     "5.8.69.100/32": {
       "asn": 210756,
@@ -183,6 +183,15 @@
       ],
       "source": "dns"
     },
+    "5.143.230.124/32": {
+      "asn": 12389,
+      "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
+      "cc": "RU",
+      "services": [
+        "isp"
+      ],
+      "source": "dns"
+    },
     "5.181.60.0/23": {
       "asn": 47764,
       "as_name": "VK — VK-AS (Mail.ru, OK, MAX, Сферум, VK Captcha)",
@@ -196,6 +205,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "5.188.57.75/32": {
+      "asn": 49505,
+      "as_name": "SELECTEL - JSC Selectel, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
     },
     "5.188.118.51/32": {
       "asn": 49505,
@@ -301,6 +319,15 @@
       ],
       "source": "dns"
     },
+    "23.105.238.164/32": {
+      "asn": 50340,
+      "as_name": "SELECTEL-MSK - JSC Selectel, RU",
+      "cc": "RU",
+      "services": [
+        "radio"
+      ],
+      "source": "dns"
+    },
     "23.105.250.180/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
@@ -337,7 +364,7 @@
       ],
       "source": "dns"
     },
-    "23.105.253.76/32": {
+    "23.105.253.148/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
       "cc": "RU",
@@ -346,7 +373,7 @@
       ],
       "source": "dns"
     },
-    "23.105.253.148/32": {
+    "23.105.253.188/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
       "cc": "RU",
@@ -373,7 +400,7 @@
       ],
       "source": "dns"
     },
-    "23.105.253.220/32": {
+    "23.105.253.228/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
       "cc": "RU",
@@ -400,15 +427,6 @@
       ],
       "source": "dns"
     },
-    "23.111.104.228/32": {
-      "asn": 50340,
-      "as_name": "SELECTEL-MSK - JSC Selectel, RU",
-      "cc": "RU",
-      "services": [
-        "radio"
-      ],
-      "source": "dns"
-    },
     "23.111.104.253/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
@@ -418,7 +436,7 @@
       ],
       "source": "dns"
     },
-    "23.111.107.60/32": {
+    "23.111.107.52/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
       "cc": "RU",
@@ -427,7 +445,7 @@
       ],
       "source": "dns"
     },
-    "23.111.107.252/32": {
+    "23.111.107.60/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
       "cc": "RU",
@@ -580,15 +598,6 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
-    },
-    "31.184.211.8/32": {
-      "asn": 49505,
-      "as_name": "SELECTEL - JSC Selectel, RU",
-      "cc": "RU",
-      "services": [
-        "radio"
-      ],
-      "source": "dns"
     },
     "31.184.211.10/32": {
       "asn": 49505,
@@ -1136,6 +1145,15 @@
       "services": [],
       "source": "asn"
     },
+    "45.155.105.30/32": {
+      "asn": 208178,
+      "as_name": "NLR - Federal State Institution _National Library of Russia (NLR)_, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "46.17.203.45/32": {
       "asn": 49675,
       "as_name": "SKBKONTUR-AS - SKB Kontur Production JSC, RU",
@@ -1242,7 +1260,6 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "radio",
         "tbank"
       ],
       "source": "asn"
@@ -1256,9 +1273,12 @@
     },
     "46.42.191.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "radio",
+        "streaming"
+      ],
       "source": "asn"
     },
     "46.61.214.90/32": {
@@ -1288,7 +1308,7 @@
       ],
       "source": "dns"
     },
-    "46.148.234.26/32": {
+    "46.148.234.223/32": {
       "asn": 49505,
       "as_name": "SELECTEL - JSC Selectel, RU",
       "cc": "RU",
@@ -1393,8 +1413,7 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "avia",
-        "gosuslugi"
+        "avia"
       ],
       "source": "asn"
     },
@@ -1451,9 +1470,11 @@
     },
     "46.235.190.0/23": {
       "asn": 34879,
-      "as_name": "NGENIX — основной российский CDN банков, медиа и ритейла",
+      "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "mobile"
+      ],
       "source": "asn"
     },
     "46.235.190.0/24": {
@@ -1504,6 +1525,7 @@
       "cc": "RU",
       "services": [
         "health-extra",
+        "misc-extra",
         "shops"
       ],
       "source": "asn"
@@ -2043,6 +2065,24 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "66.90.90.91/32": {
+      "asn": 3216,
+      "as_name": "SOVAM-AS - PJSC _Vimpelcom_, RU",
+      "cc": "RU",
+      "services": [
+        "hassle-online"
+      ],
+      "source": "dns"
+    },
+    "66.90.90.187/32": {
+      "asn": 3216,
+      "as_name": "SOVAM-AS - PJSC _Vimpelcom_, RU",
+      "cc": "RU",
+      "services": [
+        "hassle-online"
+      ],
+      "source": "dns"
     },
     "77.75.152.0/21": {
       "asn": 43247,
@@ -2622,6 +2662,15 @@
       ],
       "source": "dns"
     },
+    "80.243.79.5/32": {
+      "asn": 3216,
+      "as_name": "SOVAM-AS - PJSC _Vimpelcom_, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "80.243.79.69/32": {
       "asn": 3216,
       "as_name": "SOVAM-AS - PJSC _Vimpelcom_, RU",
@@ -3013,6 +3062,15 @@
       "services": [],
       "source": "asn"
     },
+    "82.202.213.210/32": {
+      "asn": 50340,
+      "as_name": "SELECTEL-MSK - JSC Selectel, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "82.202.230.54/32": {
       "asn": 50340,
       "as_name": "SELECTEL-MSK - JSC Selectel, RU",
@@ -3147,6 +3205,15 @@
       "cc": "RU",
       "services": [
         "ru-antiddos"
+      ],
+      "source": "dns"
+    },
+    "84.42.111.247/32": {
+      "asn": 12389,
+      "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
+      "cc": "RU",
+      "services": [
+        "gov-extra"
       ],
       "source": "dns"
     },
@@ -3890,6 +3957,15 @@
       ],
       "source": "dns"
     },
+    "85.118.181.3/32": {
+      "asn": 35021,
+      "as_name": "E-STOCK-AS - MB Information Protection LLC, RU",
+      "cc": "RU",
+      "services": [
+        "banks-extra"
+      ],
+      "source": "dns"
+    },
     "85.118.181.24/32": {
       "asn": 35021,
       "as_name": "E-STOCK-AS - MB Information Protection LLC, RU",
@@ -3924,6 +4000,15 @@
       "services": [],
       "source": "asn"
     },
+    "85.143.112.37/32": {
+      "asn": 3267,
+      "as_name": "niks - niks, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "85.158.185.0/24": {
       "asn": 207986,
       "as_name": "Ozon Банк",
@@ -3944,6 +4029,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "85.193.71.82/32": {
+      "asn": 48399,
+      "as_name": "AS-LINXDATACENTER - Svyaz VSD LLC, RU",
+      "cc": "RU",
+      "services": [
+        "ru-antiddos"
+      ],
+      "source": "dns"
     },
     "85.198.76.0/22": {
       "asn": 57073,
@@ -4250,6 +4344,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "88.212.236.36/32": {
+      "asn": 50340,
+      "as_name": "SELECTEL-MSK - JSC Selectel, RU",
+      "cc": "RU",
+      "services": [
+        "radio"
+      ],
+      "source": "dns"
     },
     "88.212.237.12/32": {
       "asn": 50340,
@@ -4741,6 +4844,15 @@
       "services": [
         "gov-extra",
         "misc-extra"
+      ],
+      "source": "dns"
+    },
+    "89.208.226.50/32": {
+      "asn": 12695,
+      "as_name": "DINET-AS - LLC Digital Network, RU",
+      "cc": "RU",
+      "services": [
+        "gov-extra"
       ],
       "source": "dns"
     },
@@ -5474,6 +5586,24 @@
       ],
       "source": "asn"
     },
+    "91.221.199.119/32": {
+      "asn": 197482,
+      "as_name": "DGIS - DoubleGIS LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
+    "91.221.199.120/32": {
+      "asn": 197482,
+      "as_name": "DGIS - DoubleGIS LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
+    },
     "91.223.63.0/24": {
       "asn": 42231,
       "as_name": "PRSBM-AS - PJSC Promsvyazbank, RU",
@@ -5560,7 +5690,6 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "streaming",
         "tbank"
       ],
       "source": "asn"
@@ -5585,7 +5714,8 @@
       "cc": "RU",
       "services": [
         "payments",
-        "sber"
+        "sber",
+        "shops"
       ],
       "source": "asn"
     },
@@ -5633,6 +5763,15 @@
       "services": [
         "banks-extra",
         "other-banks"
+      ],
+      "source": "dns"
+    },
+    "91.232.135.132/32": {
+      "asn": 57487,
+      "as_name": "MIXTELECOM-AS - Advanced Solutions LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
       ],
       "source": "dns"
     },
@@ -5747,8 +5886,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "payments",
-        "sber"
+        "payments"
       ],
       "source": "asn"
     },
@@ -5770,11 +5908,9 @@
     },
     "91.240.168.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "streaming"
-      ],
+      "services": [],
       "source": "asn"
     },
     "91.240.169.0/24": {
@@ -5782,9 +5918,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "payments",
-        "sber",
-        "shops"
+        "payments"
       ],
       "source": "asn"
     },
@@ -5839,7 +5973,7 @@
       ],
       "source": "dns"
     },
-    "92.53.77.28/32": {
+    "92.53.77.24/32": {
       "asn": 49505,
       "as_name": "SELECTEL - JSC Selectel, RU",
       "cc": "RU",
@@ -6159,15 +6293,6 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
-    },
-    "94.26.246.68/32": {
-      "asn": 49505,
-      "as_name": "SELECTEL - JSC Selectel, RU",
-      "cc": "RU",
-      "services": [
-        "radio"
-      ],
-      "source": "dns"
     },
     "94.26.246.70/32": {
       "asn": 49505,
@@ -7275,6 +7400,15 @@
       ],
       "source": "dns"
     },
+    "95.181.177.111/32": {
+      "asn": 210756,
+      "as_name": "EdgeCenterLLC - EdgeCenter LLC, RU",
+      "cc": "RU",
+      "services": [
+        "news"
+      ],
+      "source": "dns"
+    },
     "95.181.181.107/32": {
       "asn": 210756,
       "as_name": "EdgeCenterLLC - EdgeCenter LLC, RU",
@@ -7567,7 +7701,7 @@
       "services": [],
       "source": "asn"
     },
-    "109.120.144.23/32": {
+    "109.120.144.27/32": {
       "asn": 216334,
       "as_name": "LandVPS-AS - New Hosting Technologies LLC, RU",
       "cc": "RU",
@@ -7576,7 +7710,7 @@
       ],
       "source": "dns"
     },
-    "109.120.144.65/32": {
+    "109.120.144.63/32": {
       "asn": 216334,
       "as_name": "LandVPS-AS - New Hosting Technologies LLC, RU",
       "cc": "RU",
@@ -7585,7 +7719,7 @@
       ],
       "source": "dns"
     },
-    "109.120.144.90/32": {
+    "109.120.144.72/32": {
       "asn": 216334,
       "as_name": "LandVPS-AS - New Hosting Technologies LLC, RU",
       "cc": "RU",
@@ -7594,7 +7728,7 @@
       ],
       "source": "dns"
     },
-    "109.120.144.134/32": {
+    "109.120.144.152/32": {
       "asn": 216334,
       "as_name": "LandVPS-AS - New Hosting Technologies LLC, RU",
       "cc": "RU",
@@ -7603,7 +7737,7 @@
       ],
       "source": "dns"
     },
-    "109.120.144.162/32": {
+    "109.120.144.238/32": {
       "asn": 216334,
       "as_name": "LandVPS-AS - New Hosting Technologies LLC, RU",
       "cc": "RU",
@@ -8683,9 +8817,12 @@
     },
     "151.236.66.0/24": {
       "asn": 204720,
-      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
+      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "brokers",
+        "radio"
+      ],
       "source": "asn"
     },
     "151.236.67.0/24": {
@@ -8704,18 +8841,18 @@
     },
     "151.236.68.0/24": {
       "asn": 204720,
-      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
+      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
       "cc": "RU",
-      "services": [
-        "streaming"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.69.0/24": {
       "asn": 204720,
-      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
+      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
-      "services": [],
+      "services": [
+        "radio"
+      ],
       "source": "asn"
     },
     "151.236.70.0/24": {
@@ -8730,16 +8867,8 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "radio",
         "shops"
       ],
-      "source": "asn"
-    },
-    "151.236.72.0/23": {
-      "asn": 57363,
-      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
-      "cc": "RU",
-      "services": [],
       "source": "asn"
     },
     "151.236.72.0/24": {
@@ -8747,17 +8876,17 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "payments"
+        "payments",
+        "sber",
+        "shops"
       ],
       "source": "asn"
     },
     "151.236.73.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "streaming"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.74.0/24": {
@@ -8802,6 +8931,13 @@
       "services": [],
       "source": "asn"
     },
+    "151.236.80.0/23": {
+      "asn": 57363,
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "cc": "RU",
+      "services": [],
+      "source": "asn"
+    },
     "151.236.80.0/24": {
       "asn": 57363,
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
@@ -8813,12 +8949,9 @@
     },
     "151.236.81.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "payments",
-        "sber"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.82.0/24": {
@@ -8830,11 +8963,9 @@
     },
     "151.236.83.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "tbank"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.84.0/23": {
@@ -8877,8 +9008,6 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "payments",
-        "radio",
         "sber"
       ],
       "source": "asn"
@@ -8989,6 +9118,7 @@
       "cc": "RU",
       "services": [
         "payments",
+        "sber",
         "shops"
       ],
       "source": "asn"
@@ -9040,8 +9170,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "payments",
-        "sber",
+        "shops",
         "tbank"
       ],
       "source": "asn"
@@ -9055,11 +9184,9 @@
     },
     "151.236.112.0/24": {
       "asn": 204720,
-      "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
+      "as_name": "Global Cloud Network (CDNetworks RU) — российский CDN Сбера, НСПК СБП, ВТБ, Avito и 2ГИС",
       "cc": "RU",
-      "services": [
-        "streaming"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.113.0/24": {
@@ -9088,7 +9215,6 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "streaming",
         "tbank"
       ],
       "source": "asn"
@@ -9119,8 +9245,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "brokers",
-        "tbank"
+        "brokers"
       ],
       "source": "asn"
     },
@@ -9129,8 +9254,7 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "brokers",
-        "radio"
+        "brokers"
       ],
       "source": "asn"
     },
@@ -9153,7 +9277,8 @@
       "as_name": "CDNetworks - GLOBAL CLOUD NETWORK LLC, RU",
       "cc": "RU",
       "services": [
-        "payments"
+        "payments",
+        "sber"
       ],
       "source": "asn"
     },
@@ -9167,22 +9292,25 @@
       ],
       "source": "asn"
     },
+    "151.236.122.0/24": {
+      "asn": 57363,
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
+      "cc": "RU",
+      "services": [],
+      "source": "asn"
+    },
     "151.236.123.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "brokers"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.236.127.0/24": {
       "asn": 57363,
-      "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
+      "as_name": "CDNvideo — российский CDN (НСПК/СБП, статика RU-сервисов)",
       "cc": "RU",
-      "services": [
-        "radio"
-      ],
+      "services": [],
       "source": "asn"
     },
     "151.244.91.0/24": {
@@ -10850,7 +10978,25 @@
       ],
       "source": "dns"
     },
+    "178.176.128.203/32": {
+      "asn": 31133,
+      "as_name": "MF-MGSM-AS - PJSC MegaFon, RU",
+      "cc": "RU",
+      "services": [
+        "game-servers"
+      ],
+      "source": "dns"
+    },
     "178.177.13.147/32": {
+      "asn": 25159,
+      "as_name": "SONICDUO-AS - PJSC MegaFon, RU",
+      "cc": "RU",
+      "services": [
+        "mobile"
+      ],
+      "source": "dns"
+    },
+    "178.177.13.149/32": {
       "asn": 25159,
       "as_name": "SONICDUO-AS - PJSC MegaFon, RU",
       "cc": "RU",
@@ -11300,8 +11446,7 @@
       "as_name": "CDNvideo-AS - CDNvideo LLC, RU",
       "cc": "RU",
       "services": [
-        "brokers",
-        "shops"
+        "brokers"
       ],
       "source": "asn"
     },
@@ -11385,15 +11530,6 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
-    },
-    "185.40.155.13/32": {
-      "asn": 21030,
-      "as_name": "CDNNOW-AS - Cluster LLC, RU",
-      "cc": "RU",
-      "services": [
-        "hassle-online"
-      ],
-      "source": "dns"
     },
     "185.48.238.26/32": {
       "asn": 41535,
@@ -13493,6 +13629,15 @@
       ],
       "source": "dns"
     },
+    "188.162.60.210/32": {
+      "asn": 31133,
+      "as_name": "MF-MGSM-AS - PJSC MegaFon, RU",
+      "cc": "RU",
+      "services": [
+        "mobile"
+      ],
+      "source": "dns"
+    },
     "188.162.60.211/32": {
       "asn": 31133,
       "as_name": "MF-MGSM-AS - PJSC MegaFon, RU",
@@ -13958,6 +14103,15 @@
       "services": [],
       "source": "asn"
     },
+    "194.0.219.107/32": {
+      "asn": 199148,
+      "as_name": "MINZDRAV-RF-AS - MINZDRAV-RF-AS, RU",
+      "cc": "RU",
+      "services": [
+        "gov-extra"
+      ],
+      "source": "dns"
+    },
     "194.1.214.0/24": {
       "asn": 57073,
       "as_name": "Wildberries-AS - LLC Wildberries, RU",
@@ -14415,6 +14569,15 @@
       ],
       "source": "dns"
     },
+    "195.19.220.25/32": {
+      "asn": 44310,
+      "as_name": "SMH-AS - INTERNET TECHNOLOGIES LLC, RU",
+      "cc": "RU",
+      "services": [
+        "news"
+      ],
+      "source": "dns"
+    },
     "195.19.220.26/32": {
       "asn": 44310,
       "as_name": "SMH-AS - INTERNET TECHNOLOGIES LLC, RU",
@@ -14572,6 +14735,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "195.178.108.240/32": {
+      "asn": 39415,
+      "as_name": "MGTSUASIT-AS - PJSC Moscow city telephone network, RU",
+      "cc": "RU",
+      "services": [
+        "isp"
+      ],
+      "source": "dns"
     },
     "195.182.28.0/24": {
       "asn": 39267,
@@ -14965,7 +15137,8 @@
       "as_name": "CCT-AS - OOO _Sovremennye setevye tekhnologii_, RU",
       "cc": "RU",
       "services": [
-        "brokers"
+        "brokers",
+        "gosuslugi"
       ],
       "source": "asn"
     },
@@ -15248,6 +15421,15 @@
       "cc": "RU",
       "services": [],
       "source": "asn"
+    },
+    "195.226.222.240/32": {
+      "asn": 44310,
+      "as_name": "SMH-AS - INTERNET TECHNOLOGIES LLC, RU",
+      "cc": "RU",
+      "services": [
+        "misc-extra"
+      ],
+      "source": "dns"
     },
     "195.238.72.0/23": {
       "asn": 31174,
@@ -15641,6 +15823,24 @@
       "source": "asn"
     },
     "212.164.137.137/32": {
+      "asn": 12389,
+      "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
+      "cc": "RU",
+      "services": [
+        "gov-extra"
+      ],
+      "source": "dns"
+    },
+    "212.164.138.11/32": {
+      "asn": 12389,
+      "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
+      "cc": "RU",
+      "services": [
+        "gov-extra"
+      ],
+      "source": "dns"
+    },
+    "212.164.138.13/32": {
       "asn": 12389,
       "as_name": "ROSTELECOM-AS - PJSC Rostelecom, RU",
       "cc": "RU",
