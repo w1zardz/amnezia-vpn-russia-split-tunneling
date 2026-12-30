@@ -1064,9 +1064,14 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     }
 
     let mut extra_args = Vec::new();
-    if normalized_opts.lite {
-        extra_args.push("--lite".to_string());
-    }
+    extra_args.push(
+        if normalized_opts.lite {
+            "--lite"
+        } else {
+            "--full"
+        }
+        .to_string(),
+    );
     if normalized_opts.replace_all {
         extra_args.push("--replace-all".to_string());
     }

@@ -2783,9 +2783,7 @@ fn build_sync_task_xml(
         "--dns-cache-hours".to_string(),
         sync_opts.dns_cache_hours.to_string(),
     ];
-    if sync_opts.lite {
-        args.push("--lite".to_string());
-    }
+    args.push(if sync_opts.lite { "--lite" } else { "--full" }.to_string());
     if sync_opts.youtube_ingest_direct {
         args.push("--youtube-ingest-direct".to_string());
     }

@@ -1819,9 +1819,14 @@ pub fn run_install(sync_opts: &SyncOptions) -> Result<()> {
     let _ = fs::remove_file(install_dir.join("set-amnezia-routes"));
 
     let mut sync_args = Vec::new();
-    if normalized_opts.lite {
-        sync_args.push("--lite".to_string());
-    }
+    sync_args.push(
+        if normalized_opts.lite {
+            "--lite"
+        } else {
+            "--full"
+        }
+        .to_string(),
+    );
     if normalized_opts.replace_all {
         sync_args.push("--replace-all".to_string());
     }

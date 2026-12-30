@@ -846,7 +846,7 @@ fn windows_dns_compaction_prepared_plan_and_protected_ips() {
 
     // Parameter mismatch must fail
     let mut wrong_opts = opts.clone();
-    wrong_opts.lite = true;
+    wrong_opts.lite = !opts.lite;
     assert!(
         load_prepared_plan(
             &prep_file,
@@ -1537,6 +1537,38 @@ fn apply_deferred_rejects_broad_or_nonpublic_cidrs_and_carves_protected_ips() {
             .sites
             .contains_key("svc-1599.example.ru")
     );
+}
+
+#[test]
+fn lite_is_default_for_sync_install_and_startup() {
+    use amnezia_route_sync::cli::{Cli, Commands};
+    use clap::Parser;
+
+    assert!(SyncOptions::default().lite);
+    for command in [None, Some("sync"), Some("install")] {
+        let parse = |flags: &[&str]| {
+            Cli::try_parse_from(
+                ["ars"]
+                    .into_iter()
+                    .chain(command)
+                    .chain(flags.iter().copied()),
+            )
+        };
+        for (flags, lite) in [
+            (&[][..], true),
+            (&["--lite"][..], true),
+            (&["--full"][..], false),
+        ] {
+            let cli = parse(flags).unwrap();
+            let args = match cli.command {
+                None => cli.sync_flags,
+                Some(Commands::Sync(sync) | Commands::Install { sync, .. }) => sync,
+                _ => unreachable!(),
+            };
+            assert_eq!(args.to_sync_options().lite, lite);
+        }
+        assert!(parse(&["--lite", "--full"]).is_err());
+    }
 }
 
 #[test]

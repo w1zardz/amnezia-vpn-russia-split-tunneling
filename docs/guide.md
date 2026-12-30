@@ -251,9 +251,9 @@ cargo build --release
 
 | Файл | Кому | Импорт в Amnezia |
 |---|---|:---:|
-| **`amnezia-ru-direct.json`** | источник Windows-скрипта: домены с IP + сети | ✅ |
-| **`amnezia-ru-direct-ip.json`** | источник macOS-скрипта и файл для ручного импорта: сети IPv4 | ✅ |
-| `amnezia-ru-direct-lite.json` | только ядро для слабых устройств | ✅ |
+| **`amnezia-ru-direct.json`** | Windows с `--full`: домены с IP + сети | ✅ |
+| **`amnezia-ru-direct-ip.json`** | macOS и Linux с `--full` и файл для ручного импорта: сети IPv4 | ✅ |
+| `amnezia-ru-direct-lite.json` | ключевые сервисы, по умолчанию на Windows, macOS и Linux | ✅ |
 | `ru-direct-domains.txt` | домены построчно — для своих скриптов, AdGuard, Xray | — |
 | `ru-direct-ipv4.txt` | CIDR построчно | — |
 | `wg-allowed-ips.txt` | готовая строка `AllowedIPs` для конфига WireGuard/AmneziaWG | — |
@@ -545,7 +545,7 @@ updater остановится до изменения настроек: ста�
 
 </details>
 
-Лёгкий список вместо полного, свой источник, проверка без записи:
+Установщик сохраняет Lite по умолчанию. Для полного каталога используйте `install --full`. Вернуться к Lite можно через `install --lite`. Флаг `sync --full` меняет список на один запуск. Свой источник `--source` имеет приоритет.
 
 ```powershell
 amnezia-route-sync install --lite
@@ -723,7 +723,7 @@ Amnezia; при обычном обновлении он не нужен.
 "${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --dry-run
 ```
 
-Применить лёгкий список вместо полного или свой источник:
+Применить Lite или свой источник:
 
 ```bash
 "${HOME}/Library/Application Support/AmneziaRouteSync/amnezia-route-sync" sync --lite
@@ -766,7 +766,7 @@ cargo build --release
 ```
 
 Числа сверяйте с текущим [`dist/manifest.json`](../dist/manifest.json): по умолчанию
-агент ставит IP-список (`ip_entries`); ручные записи добавляются сверху. Убедиться, что
+агент ставит IPv4-сети Lite (`lite_cidrs`); ручные записи добавляются сверху. Убедиться, что
 маршрутизация живая: при включённом VPN откройте [yandex.ru/internet](https://yandex.ru/internet) —
 там должен быть ваш домашний российский IP.
 
@@ -939,7 +939,7 @@ Home, dnsmasq-ipset и OpenWrt.
 
 На Mac — **install-macos.zip**: внутри скрипт установки и автообновления.
 На iPhone/iPad — **amnezia-ru-direct-ip.json** для
-[ручного импорта](#ручной-импорт-json). macOS-скрипт сам скачивает этот список.
+[ручного импорта](#ручной-импорт-json). На macOS этот список можно выбрать через `install --full`.
 
 #### Почему не работает раздельное туннелирование в Amnezia?
 

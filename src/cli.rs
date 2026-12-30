@@ -26,9 +26,13 @@ pub struct SyncArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Использовать компактный список ключевых сервисов (amnezia-ru-direct-lite.json)
+    /// Использовать компактный список ключевых сервисов (по умолчанию)
     #[arg(long)]
     pub lite: bool,
+
+    /// Использовать полный список вместо Lite
+    #[arg(long, conflicts_with = "lite")]
+    pub full: bool,
 
     /// Свой HTTPS-URL или путь к локальному JSON-списку
     #[arg(long)]
@@ -91,7 +95,7 @@ impl SyncArgs {
     pub fn to_sync_options(&self) -> SyncOptions {
         SyncOptions {
             dry_run: self.dry_run,
-            lite: self.lite,
+            lite: !self.full,
             source: self.source.clone(),
             replace_all: self.replace_all,
             no_restart: self.no_restart,

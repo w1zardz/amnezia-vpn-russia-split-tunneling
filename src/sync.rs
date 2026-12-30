@@ -121,7 +121,7 @@ impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             dry_run: false,
-            lite: false,
+            lite: true,
             source: None,
             replace_all: false,
             no_restart: false,
