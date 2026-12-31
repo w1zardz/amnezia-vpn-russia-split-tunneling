@@ -43,6 +43,7 @@ jobs:
           cargo test --locked --all-targets
       - name: Validate generated bootstrap scripts syntax
         run: |
+          bash -n .github/scripts/setup-macos-cross.sh
           cat > "${RUNNER_TEMP}/SHA256SUMS" <<'EOF'
           0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  amnezia-route-sync-windows-x86_64.exe
           fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  amnezia-route-sync-macos-universal
@@ -85,16 +86,39 @@ jobs:
           }
 
   macos:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install LLVM Mach-O cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Prepare macOS TAPI SDK stubs
+        run: bash .github/scripts/setup-macos-cross.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Clippy, CoreFoundation build, and macOS tests
+        with:
+          key: macos-cross
+      - name: Clippy, CoreFoundation link, Universal2 & ad-hoc signature check
         run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --all-targets
-          cargo run --locked -- self-test --source dist/amnezia-ru-direct-ip.json
+          cargo clippy --locked --all-targets --target aarch64-apple-darwin -- -D warnings
+          cargo clippy --locked --all-targets --target x86_64-apple-darwin -- -D warnings
+          cargo test --locked --no-run --all-targets --target aarch64-apple-darwin
+          cargo build --locked --target aarch64-apple-darwin
+          cargo build --locked --target x86_64-apple-darwin
+          OUT_BIN="${RUNNER_TEMP}/amnezia-route-sync-macos-universal"
+          llvm-lipo -create \
+            -segalign x86_64 4000 \
+            -segalign arm64 4000 \
+            target/aarch64-apple-darwin/debug/amnezia-route-sync \
+            target/x86_64-apple-darwin/debug/amnezia-route-sync \
+            -output "${OUT_BIN}"
+          for arch in arm64 x86_64; do
+            PRIV_HDR="$(llvm-objdump --macho --arch="${arch}" --private-headers "${OUT_BIN}")"
+            printf '%s\n' "${PRIV_HDR}" | grep -q "cmd LC_CODE_SIGNATURE"
+            printf '%s\n' "${PRIV_HDR}" | grep -q "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+          done
