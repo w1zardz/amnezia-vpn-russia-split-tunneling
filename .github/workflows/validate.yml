@@ -90,13 +90,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install LLVM Mach-O cross toolchain
+      - name: Install clang and llvm-lipo
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld
+          sudo apt-get install -y clang llvm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Prepare macOS TAPI SDK stubs
         run: bash .github/scripts/setup-macos-cross.sh

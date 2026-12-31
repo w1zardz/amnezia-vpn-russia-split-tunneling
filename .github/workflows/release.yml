@@ -128,11 +128,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
-      - name: Install LLVM Mach-O cross toolchain (macOS universal)
+      - name: Install LLVM tools (macOS universal)
         if: matrix.kind == 'macos-universal'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld
+          sudo apt-get install -y clang llvm
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -143,6 +143,7 @@ jobs:
       - name: Add Rust targets and prepare macOS SDK stubs (macOS universal)
         if: matrix.kind == 'macos-universal'
         run: |
+          rustup component add llvm-tools
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           bash .github/scripts/setup-macos-cross.sh
 

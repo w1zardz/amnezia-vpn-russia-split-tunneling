@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Генерирует минимальный TAPI v4 SDK macOS 11.0+ (CoreFoundation + libSystem + libiconv)
-# и настраивает кросс-компиляцию Universal2 (arm64 + x86_64) через clang + ld64.lld + llvm-lipo
-# на Linux-раннерах без зависимости от macOS VM и Xcode.
+# и настраивает кросс-компиляцию Universal2 (arm64 + x86_64) через встроенный в Rust rust-lld
+# (-C linker=rust-lld -C linker-flavor=ld64.lld) + clang (для C/ASM ring) + llvm-lipo.
 set -Eeuo pipefail
 
 BASE_DIR="${RUNNER_TEMP:-/tmp}/amnezia-macos-cross"
@@ -16,22 +16,18 @@ mkdir -p \
   "${SDK_DIR}/usr/include/sys"
 
 CLANG_BIN="$(command -v clang)"
-LLVM_AR_BIN="$(command -v llvm-ar)"
 LLVM_LIPO_BIN="$(command -v llvm-lipo)"
-LLVM_OBJDUMP_BIN="$(command -v llvm-objdump)"
-LD64_BIN="$(command -v ld64.lld || true)"
-if [[ -z "${LD64_BIN}" ]]; then
-  for cand in /usr/lib/llvm-*/bin/ld64.lld; do
-    if [[ -x "${cand}" ]]; then
-      LD64_BIN="${cand}"
-      break
-    fi
-  done
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+RUST_LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin"
+if [[ -x "${RUST_LLVM_BIN}/llvm-ar" ]]; then
+  LLVM_AR_BIN="${RUST_LLVM_BIN}/llvm-ar"
+else
+  LLVM_AR_BIN="$(command -v llvm-ar)"
 fi
-if [[ -z "${LD64_BIN}" ]]; then
-  LLD_RAW="$(command -v ld.lld || command -v lld)"
-  ln -sf "${LLD_RAW}" "${BIN_DIR}/ld64.lld"
-  LD64_BIN="${BIN_DIR}/ld64.lld"
+if [[ -x "${RUST_LLVM_BIN}/llvm-objdump" ]]; then
+  LLVM_OBJDUMP_BIN="${RUST_LLVM_BIN}/llvm-objdump"
+else
+  LLVM_OBJDUMP_BIN="$(command -v llvm-objdump)"
 fi
 
 cat > "${SDK_DIR}/SDKSettings.json" <<'EOF'
@@ -252,29 +248,29 @@ EOF
 
 chmod 755 "${BIN_DIR}/cc-aarch64-apple-darwin" "${BIN_DIR}/cc-x86_64-apple-darwin"
 
-# Smoke-тест компиляции, Mach-O линковки и lipo обоих срезов до запуска Cargo.
-cat > "${BASE_DIR}/smoke.c" <<'EOF'
-extern int CFPreferencesSynchronize(const void *, const void *, const void *);
-int main(void) { return 0; }
+# Smoke-тест прямой линковки rustc + rust-lld (ld64.lld) и llvm-lipo для обоих срезов.
+cat > "${BASE_DIR}/smoke.rs" <<'EOF'
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFGetTypeID(cf: *const core::ffi::c_void) -> usize;
+}
+fn main() {
+    let _ = CFGetTypeID as usize;
+}
 EOF
-for pair in "arm64:arm64-apple-macosx11.0" "x86_64:x86_64-apple-macosx11.0"; do
-  arch="${pair%%:*}"
-  triple="${pair#*:}"
-  "${CLANG_BIN}" "--target=${triple}" -isysroot "${SDK_DIR}" "--ld-path=${LD64_BIN}" \
-    -Wl,-adhoc_codesign -Wl,-dead_strip -nodefaultlibs \
-    -framework CoreFoundation -liconv -lSystem -lc -lm \
-    -arch "${arch}" "-mmacosx-version-min=11.0.0" \
-    "${BASE_DIR}/smoke.c" -o "${BASE_DIR}/smoke-${arch}"
+RUST_LINK_FLAGS="-C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=-adhoc_codesign"
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  SDKROOT="${SDK_DIR}" MACOSX_DEPLOYMENT_TARGET="11.0" \
+    rustc --target "${target}" -C linker=rust-lld -C linker-flavor=ld64.lld -C link-arg=-adhoc_codesign \
+    "${BASE_DIR}/smoke.rs" -o "${BASE_DIR}/smoke-${target}"
 done
 "${LLVM_LIPO_BIN}" -create \
   -segalign x86_64 4000 \
   -segalign arm64 4000 \
-  "${BASE_DIR}/smoke-arm64" \
-  "${BASE_DIR}/smoke-x86_64" \
+  "${BASE_DIR}/smoke-aarch64-apple-darwin" \
+  "${BASE_DIR}/smoke-x86_64-apple-darwin" \
   -output "${BASE_DIR}/smoke-universal"
-rm -f "${BASE_DIR}/smoke.c" "${BASE_DIR}/smoke-arm64" "${BASE_DIR}/smoke-x86_64" "${BASE_DIR}/smoke-universal"
-
-COMMON_LINK_ARGS="-C link-arg=-isysroot -C link-arg=${SDK_DIR} -C link-arg=--ld-path=${LD64_BIN} -C link-arg=-Wl,-adhoc_codesign"
+rm -f "${BASE_DIR}/smoke.rs" "${BASE_DIR}/smoke-aarch64-apple-darwin" "${BASE_DIR}/smoke-x86_64-apple-darwin" "${BASE_DIR}/smoke-universal"
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   {
@@ -282,11 +278,9 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "MACOSX_DEPLOYMENT_TARGET=11.0"
     echo "CC_aarch64_apple_darwin=${BIN_DIR}/cc-aarch64-apple-darwin"
     echo "AR_aarch64_apple_darwin=${LLVM_AR_BIN}"
-    echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=${CLANG_BIN}"
-    echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=--target=arm64-apple-macosx11.0 ${COMMON_LINK_ARGS}"
+    echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=${RUST_LINK_FLAGS}"
     echo "CC_x86_64_apple_darwin=${BIN_DIR}/cc-x86_64-apple-darwin"
     echo "AR_x86_64_apple_darwin=${LLVM_AR_BIN}"
-    echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=${CLANG_BIN}"
-    echo "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=--target=x86_64-apple-macosx11.0 ${COMMON_LINK_ARGS}"
+    echo "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=${RUST_LINK_FLAGS}"
   } >> "${GITHUB_ENV}"
 fi
