@@ -147,19 +147,24 @@ https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/do
 
 ## ❓ Частые вопросы
 
-**Нужна ли подписка Amnezia Premium?**
+### Нужна ли подписка Amnezia Premium?
+
 Для своего сервера (Self-hosted) — нет. Подключение Amnezia Premium поддерживается. Подключение **Amnezia Free** не поддерживает раздельное туннелирование по IP (клиент и JSON это ограничение не снимают).
 
-**Это работает с AmneziaWG (включая 2.0 / 3.x)?**
+### Это работает с AmneziaWG (включая 2.0 / 3.x)?
+
 С протоколом AmneziaWG внутри клиента AmneziaVPN — да. Отдельное приложение AmneziaWG автообновлятор не настраивает, но для его конфига в релизе есть готовая строка [`wg-allowed-ips.txt`](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/releases/latest/download/wg-allowed-ips.txt).
 
-**AmneziaVPN на Windows долго подключается или зависает на «Подключение…»?**
+### AmneziaVPN на Windows долго подключается или зависает на «Подключение…»?
+
 Попробуйте отключить раздельное туннелирование приложений и оставить исключения по IP-адресам. [Как проверить и сохранить список сайтов](docs/windows-app-split.md).
 
-**Если сайт всё ещё открывается через VPN?**
+### Если сайт всё ещё открывается через VPN?
+
 Проверьте: (1) выбран ли режим «Адреса из списка **НЕ** должны использовать VPN», (2) включён ли тумблер раздельного туннелирования, (3) переподключили ли VPN после импорта. Если сайт всё равно идёт в туннель — откройте [Issue](https://github.com/w1zardz/amnezia-vpn-russia-split-tunneling/issues/new) с доменом, ОС и версией клиента. [Подробная диагностика](docs/guide.md#почему-не-работает-раздельное-туннелирование-в-amnezia).
 
-**Что с IPv6 и защитой IP?**
+### Что с IPv6 и защитой IP?
+
 AmneziaVPN поддерживает раздельное туннелирование только по IPv4. [Что делать при IPv6](docs/guide.md#у-меня-есть-ipv6--российские-сайты-тормозят-или-не-грузится-оплата-что-делать) · [KillSwitch на Windows](docs/windows-killswitch.md) · [Защита IP](docs/ip-privacy.md) · [WFP-защита приложений](docs/app-vpn-guard.md).
 
 ## 🤝 Помочь проекту
