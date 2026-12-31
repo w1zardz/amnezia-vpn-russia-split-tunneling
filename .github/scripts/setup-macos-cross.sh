@@ -16,18 +16,23 @@ mkdir -p \
   "${SDK_DIR}/usr/include/sys"
 
 CLANG_BIN="$(command -v clang)"
-CLANG_REAL="$(readlink -f "${CLANG_BIN}")"
 LLVM_AR_BIN="$(command -v llvm-ar)"
+LLVM_LIPO_BIN="$(command -v llvm-lipo)"
 LLVM_OBJDUMP_BIN="$(command -v llvm-objdump)"
-LLD_RAW="$(command -v ld.lld || command -v lld)"
-LLD_REAL="$(readlink -f "${LLD_RAW}")"
-
-cat > "${BIN_DIR}/ld64-wrapper" <<EOF
-#!/usr/bin/env bash
-exec "${LLD_REAL}" -flavor darwin "\$@"
-EOF
-chmod 755 "${BIN_DIR}/ld64-wrapper"
-LD64_BIN="${BIN_DIR}/ld64-wrapper"
+LD64_BIN="$(command -v ld64.lld || true)"
+if [[ -z "${LD64_BIN}" ]]; then
+  for cand in /usr/lib/llvm-*/bin/ld64.lld; do
+    if [[ -x "${cand}" ]]; then
+      LD64_BIN="${cand}"
+      break
+    fi
+  done
+fi
+if [[ -z "${LD64_BIN}" ]]; then
+  LLD_RAW="$(command -v ld.lld || command -v lld)"
+  ln -sf "${LLD_RAW}" "${BIN_DIR}/ld64.lld"
+  LD64_BIN="${BIN_DIR}/ld64.lld"
+fi
 
 cat > "${SDK_DIR}/SDKSettings.json" <<'EOF'
 {"Version":"14.0","CanonicalName":"macosx14.0","DisplayName":"macOS 14.0","MinimalDisplayName":"14.0","MaximumDeploymentTarget":"14.0.99","DefaultProperties":{"PLATFORM_NAME":"macosx","MACOSX_DEPLOYMENT_TARGET":"11.0"},"SupportedTargets":{"macosx":{"Archs":["arm64","arm64e","x86_64"],"LLVMTargetTripleVendor":"apple","LLVMTargetTripleSys":"macosx","LLVMTargetTripleEnvironment":"","DefaultDeploymentTarget":"11.0","MinimumDeploymentTarget":"11.0","MaximumDeploymentTarget":"14.0.99"}}}
@@ -237,17 +242,17 @@ done
 
 cat > "${BIN_DIR}/cc-aarch64-apple-darwin" <<EOF
 #!/usr/bin/env bash
-exec "${CLANG_REAL}" --target=arm64-apple-macosx11.0 -isysroot "${SDK_DIR}" "\$@"
+exec "${CLANG_BIN}" --target=arm64-apple-macosx11.0 -isysroot "${SDK_DIR}" "\$@"
 EOF
 
 cat > "${BIN_DIR}/cc-x86_64-apple-darwin" <<EOF
 #!/usr/bin/env bash
-exec "${CLANG_REAL}" --target=x86_64-apple-macosx11.0 -isysroot "${SDK_DIR}" "\$@"
+exec "${CLANG_BIN}" --target=x86_64-apple-macosx11.0 -isysroot "${SDK_DIR}" "\$@"
 EOF
 
 chmod 755 "${BIN_DIR}/cc-aarch64-apple-darwin" "${BIN_DIR}/cc-x86_64-apple-darwin"
 
-# Smoke-тест компиляции и Mach-O линковки обоих срезов до запуска Cargo.
+# Smoke-тест компиляции, Mach-O линковки и lipo обоих срезов до запуска Cargo.
 cat > "${BASE_DIR}/smoke.c" <<'EOF'
 extern int CFPreferencesSynchronize(const void *, const void *, const void *);
 int main(void) { return 0; }
@@ -255,13 +260,19 @@ EOF
 for pair in "arm64:arm64-apple-macosx11.0" "x86_64:x86_64-apple-macosx11.0"; do
   arch="${pair%%:*}"
   triple="${pair#*:}"
-  "${CLANG_REAL}" "--target=${triple}" -isysroot "${SDK_DIR}" "--ld-path=${LD64_BIN}" \
+  "${CLANG_BIN}" "--target=${triple}" -isysroot "${SDK_DIR}" "--ld-path=${LD64_BIN}" \
     -Wl,-adhoc_codesign -Wl,-dead_strip -nodefaultlibs \
     -framework CoreFoundation -liconv -lSystem -lc -lm \
-    -arch "${arch}" -mmacosx-version-min=11.0.0 \
+    -arch "${arch}" "-mmacosx-version-min=11.0.0" \
     "${BASE_DIR}/smoke.c" -o "${BASE_DIR}/smoke-${arch}"
 done
-rm -f "${BASE_DIR}/smoke.c" "${BASE_DIR}/smoke-arm64" "${BASE_DIR}/smoke-x86_64"
+"${LLVM_LIPO_BIN}" -create \
+  -segalign x86_64 4000 \
+  -segalign arm64 4000 \
+  "${BASE_DIR}/smoke-arm64" \
+  "${BASE_DIR}/smoke-x86_64" \
+  -output "${BASE_DIR}/smoke-universal"
+rm -f "${BASE_DIR}/smoke.c" "${BASE_DIR}/smoke-arm64" "${BASE_DIR}/smoke-x86_64" "${BASE_DIR}/smoke-universal"
 
 COMMON_LINK_ARGS="-C link-arg=-isysroot -C link-arg=${SDK_DIR} -C link-arg=--ld-path=${LD64_BIN} -C link-arg=-Wl,-adhoc_codesign"
 
@@ -271,11 +282,11 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "MACOSX_DEPLOYMENT_TARGET=11.0"
     echo "CC_aarch64_apple_darwin=${BIN_DIR}/cc-aarch64-apple-darwin"
     echo "AR_aarch64_apple_darwin=${LLVM_AR_BIN}"
-    echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=${CLANG_REAL}"
+    echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=${CLANG_BIN}"
     echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=--target=arm64-apple-macosx11.0 ${COMMON_LINK_ARGS}"
     echo "CC_x86_64_apple_darwin=${BIN_DIR}/cc-x86_64-apple-darwin"
     echo "AR_x86_64_apple_darwin=${LLVM_AR_BIN}"
-    echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=${CLANG_REAL}"
+    echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=${CLANG_BIN}"
     echo "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=--target=x86_64-apple-macosx11.0 ${COMMON_LINK_ARGS}"
   } >> "${GITHUB_ENV}"
 fi
