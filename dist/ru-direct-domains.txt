@@ -480,6 +480,9 @@ government.ru
 gpb.ru
 gpbmobile.ru
 gq.ru
+grand-mobile-ru.servers4.pro
+grand-mobile.servers4.pro
+grand-mobile2.servers4.pro
 grnd.game
 grnd.gg
 grndgg.ru

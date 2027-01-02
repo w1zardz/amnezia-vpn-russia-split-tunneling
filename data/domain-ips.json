@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "updated": "2027-01-01",
+  "updated": "2027-01-02",
   "asn_table": "https://iptoasn.com/data/ip2asn-v4.tsv.gz",
-  "resolved": 1507,
-  "total": 1603,
+  "resolved": 1510,
+  "total": 1606,
   "domains": {
     "100ballnik.com": [
       "185.178.208.151"
@@ -1874,6 +1874,18 @@
     ],
     "gpbmobile.ru": [
       "91.206.127.162"
+    ],
+    "grand-mobile-ru.servers4.pro": [
+      "66.90.90.92",
+      "66.90.90.188"
+    ],
+    "grand-mobile.servers4.pro": [
+      "143.20.177.3"
+    ],
+    "grand-mobile2.servers4.pro": [
+      "104.26.12.47",
+      "104.26.13.47",
+      "172.67.74.127"
     ],
     "grnd.game": [
       "87.251.65.36"

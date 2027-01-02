@@ -102,9 +102,6 @@ fn grand_and_rustore_download_routes_survive_missing_dns() {
     );
 
     let required_ips: Vec<Ipv4Addr> = [
-        "91.240.87.158",
-        "143.20.177.3",
-        "104.26.13.47",
         "80.66.82.63",
         "80.66.82.71",
         "80.66.82.80",
@@ -141,11 +138,33 @@ fn grand_and_rustore_download_routes_survive_missing_dns() {
             }
         }
         assert!(dom_set.contains("arena1005.grnd.gg"));
+        for host in [
+            "grand-mobile.servers4.pro",
+            "grand-mobile-ru.servers4.pro",
+            "grand-mobile2.servers4.pro",
+            "test.cdngrand.com",
+        ] {
+            assert!(dom_set.contains(host), "missing {host} in {tiers:?}");
+        }
 
         let nets: Vec<Ipv4Cidr> = cidrs
             .iter()
             .map(|c| Ipv4Cidr::parse_strict(c).unwrap())
             .collect();
+        for addr in [
+            "143.20.177.3",
+            "66.90.90.92",
+            "66.90.90.188",
+            "104.26.12.47",
+            "104.26.13.47",
+            "172.67.74.127",
+            "91.240.87.158",
+        ] {
+            let ip = addr.parse().unwrap();
+            let routes: Vec<_> = nets.iter().filter(|n| n.contains_addr(ip)).collect();
+            assert_eq!(routes.len(), 1, "coverage for {ip} in {tiers:?}");
+            assert_eq!(routes[0].to_string(), format!("{addr}/32"));
+        }
         for &ip in &required_ips {
             assert!(
                 nets.iter().any(|n| n.contains_addr(ip)),
